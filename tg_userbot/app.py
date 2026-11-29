@@ -29,6 +29,7 @@ async def _notify_replay_loop(interval=600.0):
         except Exception as e:
             logger.warning(f"通知重发异常（下轮继续）：{e}")
         await asyncio.sleep(interval)
+from . import config
 from . import state
 from . import api_server
 from . import netio
@@ -265,12 +266,22 @@ async def _keepalive_ping_loop():
     pts——顺手与本地 MessageBox 的 pts 对比，「连接活着但更新流卡死」（收不到
     任何新消息、请求却正常）从此可检测：连续落后 → catch_up 补拉；补拉两轮
     仍落后（更新循环已死时 catch_up 经队列唤醒是空操作）→ 断开连接，让
-    _main_serve 重连换一个全新的更新循环。"""
+    _main_serve 重连换一个全新的更新循环。
+
+    2026-11-28 追加隧道半死踢醒：代理**进程**活着但上游死透时，TCP 连接
+    看似还在、Telethon 收包无读超时 → run_until_disconnected 永不返回、
+    _main_serve 醒不来（bot 静默 3.5h 直到人工重启，全天事故）。此前的
+    ping 失败被静默吞掉、从不计数——「落后四轮断开」要求 ping 成功才能
+    检测落后，僵尸模式下永远走不到。现在连续 ping 失败也计数，到阈值
+    强制 disconnect 踢醒重连守护。"""
     behind_rounds = 0
+    ping_fail_rounds = 0
+    kick_rounds = int(getattr(config, "KEEPALIVE_PING_FAIL_KICK_ROUNDS", 4))
     try:
         while True:
             await asyncio.sleep(KEEPALIVE_PING_SECONDS)
             if state.client is None or not state.client.is_connected():
+                ping_fail_rounds = 0   # 掉线已交给 _main_serve，重新计数
                 continue        # 掉线期间交给 _main_serve，不抢
             try:
                 server_state = await asyncio.wait_for(
@@ -278,8 +289,19 @@ async def _keepalive_ping_loop():
             except asyncio.CancelledError:
                 raise
             except Exception:
-                pass            # ping 失败 = 链路抖动，下轮再试
+                ping_fail_rounds += 1
+                if ping_fail_rounds >= kick_rounds:
+                    logger.error(
+                        f"📬 连续 {ping_fail_rounds} 轮 ping 失败"
+                        "（隧道疑似半死：代理进程活着但上游无数据），"
+                        "断开主客户端踢醒重连守护…")
+                    ping_fail_rounds = 0
+                    try:
+                        await state.client.disconnect()
+                    except Exception:
+                        pass
                 continue
+            ping_fail_rounds = 0
             behind_rounds = await _heal_update_gap(server_state,
                                                    behind_rounds)
     except asyncio.CancelledError:

@@ -1231,6 +1231,12 @@ TELEGRAM_AUTO_RECONNECT = False
 # 下载活跃时 ping 是无谓开销但可忽略（<0.1KB/s）。
 KEEPALIVE_PING_SECONDS = 55
 
+# 隧道半死踢醒阈值（2026-11-28 全天事故的修复）：代理**进程**活着但上游
+# 死透时，TCP 连接看似还在、Telethon 收包无读超时 → run_until_disconnected
+# 永不返回、_main_serve 醒不来，bot 静默直到人工重启。ping 连续失败到
+# 该轮数 → 强制 disconnect 踢醒重连守护（4 轮 ≈ 4 分钟全死）。
+KEEPALIVE_PING_FAIL_KICK_ROUNDS = 4
+
 SERVE_RECONNECT_BASE_DELAY = 5
 SERVE_RECONNECT_MAX_DELAY = 120
 
