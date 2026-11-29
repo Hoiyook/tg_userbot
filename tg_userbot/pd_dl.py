@@ -176,9 +176,77 @@ def api_jobs():
     try:
         d = _daemon_api('GET', '/jobs')
         d['ok'] = True
-        return d
     except OSError as e:
         return {'ok': False, 'error': f'pd_daemon 不可达: {e}'}
+    # 本地进度增强（2026-11-29 owner：运行中任务只有"运行中"三个字，
+    # 93 文件 353GB 的任务没法判断还要多久）。数据全部本地可得：
+    # ~/.pd_state/<tag>.tsv 清单（id/name/size/sha）+ dest 目录 .ok 计数。
+    jobs = d.get('jobs') or {}
+    for tag, j in jobs.items():
+        try:
+            j['progress'] = _local_progress(tag)
+        except Exception:
+            j['progress'] = None     # 增强失败不影响原视图
+    return d
+
+
+def _state_dir():
+    """pd.sh 的状态目录（tag → 清单/dest 指针）。测试可 patch。"""
+    return os.path.expanduser('~/.pd_state')
+
+
+def _local_progress(tag):
+    """从 ~/.pd_state 清单 + dest 目录算下载进度；数据不齐返回 None。
+
+    .ok 是 pd.sh 校验 SHA256 后落的标记 = 文件真正完成；当前文件取
+    清单里第一个没有 .ok 的行（.part 在 gh 拉取阶段不可见，不猜）。"""
+    state_tsv = os.path.join(_state_dir(), f'{tag}.tsv')
+    if not os.path.isfile(state_tsv):
+        return None
+    rows = []
+    with open(state_tsv, encoding='utf-8') as f:
+        for ln in f:
+            # 清单格式：id \t name \t size \t sha——name 是第 2 列
+            parts = (ln.rstrip('\n').split('\t') + ['', '', '', ''])[:4]
+            name, size = parts[1], parts[2]
+            try:
+                sz = int(float(size) if size else 0)
+            except ValueError:
+                sz = 0
+            if name:
+                rows.append((name, sz))
+    if not rows:
+        return None
+    dest = ''
+    dest_path = os.path.join(_state_dir(), f'{tag}.dest')
+    try:
+        with open(dest_path, encoding='utf-8') as f:
+            dest = f.read().strip()
+    except OSError:
+        pass
+    if not dest or not os.path.isdir(dest):
+        return None
+    done_files = 0
+    done_bytes = 0
+    current = None
+    for name, sz in rows:
+        if os.path.isfile(os.path.join(dest, name + '.ok')):
+            done_files += 1
+            done_bytes += sz
+        elif current is None:
+            current = name
+    total_bytes = sum(sz for _, sz in rows)
+    alive = done_files < len(rows)
+    return {
+        'total_files': len(rows),
+        'done_files': done_files,
+        'total_bytes': total_bytes,
+        'done_bytes': done_bytes,
+        'pct': round(done_bytes * 100.0 / total_bytes, 1) if total_bytes else 0,
+        'current': (current or '')[:60],
+        'dest': dest,
+        'active': alive,
+    }
 
 def api_clean(link):
     try:

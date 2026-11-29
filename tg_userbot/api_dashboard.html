@@ -995,9 +995,26 @@ async function loadPD() {
       const j = jobs[tag];
       const st = j.alive ? "🟢 运行中" : "⚪ 已结束";
       return '<div class="qrow"><div class="info"><div class="nm">' + st + ' ' + esc(tag) +
-        '</div><div class="dt">' + esc(j.dest || "") + ' · 启动 ' + esc(j.started || "?") + '</div></div></div>';
+        '</div><div class="dt">' + esc(j.dest || "") + ' · 启动 ' + esc(j.started || "?") + '</div>' +
+        pdProgressHtml(j.progress) + '</div></div>';
     }).join("");
   } catch (e) { el.innerHTML = '<div class="note">❌ ' + esc(String(e)) + '</div>'; }
+}
+// 直链任务进度条（2026-11-29）：文件数 + 字节数双口径，.ok=SHA256 校验
+// 通过才算完成；当前文件名展示到哪一步
+function pdProgressHtml(p) {
+  if (!p) return "";
+  const gb = n => (n / 1e9).toFixed(1);
+  const pct = Math.max(0, Math.min(100, p.pct || 0));
+  const bar = '<div style="height:6px;border-radius:3px;background:var(--line);'
+    + 'margin-top:6px;overflow:hidden"><div style="height:100%;width:' + pct
+    + '%;background:var(--blue);border-radius:3px"></div></div>';
+  const head = '<div class="dt" style="margin-top:5px;color:var(--tx)">📁 '
+    + p.done_files + '/' + p.total_files + ' 个文件 · '
+    + gb(p.done_bytes) + '/' + gb(p.total_bytes) + ' GB（' + pct + '%）</div>';
+  const cur = p.current
+    ? '<div class="dt">⏳ 当前：' + esc(p.current) + '</div>' : "";
+  return head + bar + cur;
 }
 async function pdStart() {
   const link = document.getElementById("pdLink").value.trim();

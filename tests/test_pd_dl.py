@@ -11,6 +11,8 @@ daemon 交互全部 mock（_daemon_api / urllib），绝不真发请求。覆盖
 """
 import sys
 import os
+import shutil
+import tempfile
 import unittest
 from unittest import mock
 
@@ -133,3 +135,73 @@ class ApiWrappersTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class LocalProgressTest(unittest.TestCase):
+    """直链任务本地进度（2026-11-29 owner）：运行中任务此前只有"运行中"
+    三个字。进度数据全部本地可得——~/.pd_state 清单 + dest .ok 计数。"""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp(prefix="pd_prog_")
+        self.addCleanup(shutil.rmtree, self.d, ignore_errors=True)
+        self.state_dir = os.path.join(self.d, ".pd_state")
+        os.makedirs(self.state_dir)
+        self.dest = os.path.join(self.d, "dest")
+        os.makedirs(self.dest)
+        # 清单：3 个文件 100+200+300 字节
+        with open(os.path.join(self.state_dir, "pd-TEST.tsv"), "w") as f:
+            f.write("id1\ta.rar\t100\tsha1\n")
+            f.write("id2\tb.rar\t200\tsha2\n")
+            f.write("id3\tc.rar\t300\tsha3\n")
+        with open(os.path.join(self.state_dir, "pd-TEST.dest"), "w") as f:
+            f.write(self.dest)
+
+    def _progress(self):
+        with mock.patch.object(pd_dl, "_state_dir",
+                               return_value=self.state_dir):
+            return pd_dl._local_progress("pd-TEST")
+
+    def test_no_ok_means_zero(self):
+        p = self._progress()
+        self.assertEqual(p["total_files"], 3)
+        self.assertEqual(p["done_files"], 0)
+        self.assertEqual(p["pct"], 0)
+        self.assertEqual(p["current"], "a.rar")
+
+    def test_ok_counts_files_and_bytes(self):
+        for n in ("a.rar", "b.rar"):
+            open(os.path.join(self.dest, n + ".ok"), "w").close()
+        p = self._progress()
+        self.assertEqual(p["done_files"], 2)
+        self.assertEqual(p["done_bytes"], 300)
+        self.assertEqual(p["pct"], 50.0)
+        self.assertEqual(p["current"], "c.rar", "第一个没 .ok 的行")
+
+    def test_all_done_active_false(self):
+        for n in ("a.rar", "b.rar", "c.rar"):
+            open(os.path.join(self.dest, n + ".ok"), "w").close()
+        p = self._progress()
+        self.assertEqual(p["done_files"], 3)
+        self.assertFalse(p["active"])
+
+    def test_missing_state_returns_none(self):
+        with mock.patch.object(pd_dl, "_state_dir",
+                               return_value=self.state_dir):
+            self.assertIsNone(pd_dl._local_progress("pd-NOPE"))
+
+    def test_missing_dest_returns_none(self):
+        with open(os.path.join(self.state_dir, "pd-TEST.dest"), "w") as f:
+            f.write(os.path.join(self.d, "gone"))
+        self.assertIsNone(self._progress())
+
+    def test_api_jobs_enriches_progress(self):
+        daemon = {"jobs": {"pd-TEST": {"alive": True, "dest": self.dest}}}
+        with mock.patch.object(pd_dl, "_daemon_api",
+                               return_value=daemon), (
+             mock.patch.object(pd_dl, "_state_dir",
+                               return_value=self.state_dir)
+        ):
+            d = pd_dl.api_jobs()
+        p = d["jobs"]["pd-TEST"]["progress"]
+        self.assertEqual(p["total_files"], 3, "api_jobs 必须带上本地进度")
+        self.assertEqual(p["dest"], self.dest)
