@@ -1126,6 +1126,7 @@ async def handle_sse(request):
                 ["/api/status", "/api/queues", "/api/queue_detail",
                  "/api/chrome", "/api/backup",
                  "/api/pd/jobs", "/api/paw_backfill", "/api/paw_schedule",
+                 "/api/cmd_audit", "/api/cmd_audit/rules",
                  "/api/history?n=30", "/api/submissions?n=30", "/api/links",
                  "/api/commands"])}
             await resp.write(
@@ -2359,6 +2360,42 @@ async def handle_pd_clean(request):
     return _json(pd_dl.api_clean(link))
 
 
+async def handle_cmd_audit(request):
+    """指令审计视图：按配置过滤的台账行 + 当前配置。"""
+    from . import runtime_db as _rtdb
+    try:
+        n = int(request.query.get("limit", 50))
+    except ValueError:
+        n = 50
+    n = max(1, min(n, 200))
+    rows = _rtdb.list_cmd_audit(limit=n)
+    for r in rows:
+        r["reply_text"] = (r.get("reply_text") or "")[:600]
+    return _json({"ok": True, "rules": _rtdb.cmd_audit_rules(),
+                  "rows": rows})
+
+
+async def handle_cmd_audit_rules(request):
+    """审计指令配置：GET 查看；POST {add} / {remove} 增删（指令头）。"""
+    from . import runtime_db as _rtdb
+    if request.method == "GET":
+        return _json({"ok": True, "rules": _rtdb.cmd_audit_rules()})
+    try:
+        body = await request.json()
+    except Exception:
+        return _json({"ok": False, "error": "请求体不是合法 JSON"}, 400)
+    add = str(body.get("add") or "").strip()
+    remove = str(body.get("remove") or "").strip()
+    if add:
+        head = add.split()[0].lstrip("/").split("@")[0].lower()
+        rules = _rtdb.cmd_audit_rules_add(head)
+    elif remove:
+        rules = _rtdb.cmd_audit_rules_remove(remove)
+    else:
+        return _json({"ok": False, "error": "缺少 add 或 remove"}, 400)
+    return _json({"ok": True, "rules": rules})
+
+
 async def handle_commands_registry(request):
     """指令中心的面板数据：分组 + 每条指令的用法说明（bot 注册表同源）。"""
     safe = _safe_command_names()
@@ -2429,6 +2466,14 @@ async def handle_cmd(request):
     if not handled:
         return _json({"ok": False, "error": f"未识别的指令：/{head}"}, 400)
     text = "\n\n".join(r for r in ev.replies if r).strip()
+    # 指令审计（2026-11-29 owner）：面板执行的命令也入台账（chat_id=0
+    # 自增段），命中审计配置的进审计表；reply_text 记录面板收到的回复。
+    try:
+        from . import runtime_db as _rtdb
+        _st = (_rtdb.CMD_SUCCESS if handled else _rtdb.CMD_FAILED)
+        _rtdb.record_panel_audit(cmd, text, _st)
+    except Exception as e:
+        logger.warning(f"面板指令审计落账失败（忽略）：{e}")
     return _json({"ok": True, "cmd": cmd.split()[0],
                   "text": text or "已执行（无文本回复，结果看控制面板通知）"})
 
@@ -2470,6 +2515,9 @@ def make_app() -> web.Application:
         web.get("/api/links", handle_links),
         web.post("/api/links_done", handle_links_done),
         web.get("/api/commands", handle_commands_registry),
+        web.get("/api/cmd_audit", handle_cmd_audit),
+        web.get("/api/cmd_audit/rules", handle_cmd_audit_rules),
+        web.post("/api/cmd_audit/rules", handle_cmd_audit_rules),
         web.get("/api/pd/status", handle_pd_status),
         web.get("/api/gum/status", handle_gum_status),
         web.post("/api/gum/start", handle_gum_start),

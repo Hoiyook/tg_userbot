@@ -368,6 +368,14 @@ def _table_columns(conn, table):
         conn, f"PRAGMA table_info({table})").fetchall()}
 
 
+def _migrate_v25():
+    """v25：cmd_ledger 补 reply_text 列（幂等：列存在即跳过）。"""
+    def do(conn):
+        if "reply_text" not in _table_columns(conn, "cmd_ledger"):
+            _execute(conn, "ALTER TABLE cmd_ledger ADD COLUMN reply_text TEXT")
+    _write(do, "v25 cmd_ledger.reply_text")
+
+
 def _migrate_v3():
     def do(conn):
         if "chain" not in _table_columns(conn, "listener_checkpoints"):
@@ -532,6 +540,12 @@ def migrate() -> int:
         # listen.json 由 listener.load_listen_config 的启动导入负责
         # （表空 + JSON 非空 → 一次性导入）。
         logger.info("🗄 Runtime DB 迁移：v24（+ listener_rules 监听规则持久层）")
+    if version < 25:
+        # v24 → v25：cmd_ledger + reply_text（指令审计：bot 回复与后续
+        # 通知）。ALTER 不幂等：带列检查补（老夹具库可能连表都没有——
+        # 建表清单已带全量列，跳过即可）。
+        _migrate_v25()
+        logger.info("🗄 Runtime DB 迁移：v25（cmd_ledger + reply_text 指令审计）")
     if version != target:
         set_schema_meta("schema_version", target)
         logger.info(f"🗄 Runtime DB schema 版本：{version or '（无）'} → {target}")
@@ -3896,6 +3910,8 @@ def _row_to_cmd_ledger(row):
         "cmd_text": row["cmd_text"], "status": row["status"],
         "error": row["error"], "received_at": row["received_at"],
         "executed_at": row["executed_at"],
+        "reply_text": (row["reply_text"] if "reply_text" in row.keys()
+                       else "") or "",
     }
 
 
@@ -3958,6 +3974,156 @@ def list_cmd_ledger(status=None, limit=30):
         return [_row_to_cmd_ledger(r) for r in rows]
 
     return _read(do, "列指令台账")
+
+
+# ============================================================
+# 指令审计（2026-11-29 owner）：配置过滤 + bot 回复/后续通知捕获
+# ============================================================
+_AUDIT_RULES_KEY = "cmd_audit_rules"
+_AUDIT_REPLY_SEP = "\n─────\n"
+_AUDIT_REPLY_MAX = 2000       # 单行 reply_text 总上限
+_AUDIT_FOLLOWUP_TTL = 24 * 3600   # 后续通知关联窗口
+
+
+def cmd_audit_rules():
+    """审计指令头清单（schema_meta JSON 数组，如 ["paw_plan","pd"]）。"""
+    raw = get_schema_meta(_AUDIT_RULES_KEY)
+    if not raw:
+        return []
+    try:
+        data = json.loads(raw)
+        return [str(x).lstrip("/").strip() for x in data if str(x).strip()]
+    except ValueError:
+        return []
+
+
+def cmd_audit_rules_add(head):
+    head = str(head or "").lstrip("/").strip().lower()
+    if not head:
+        return cmd_audit_rules()
+    rules = cmd_audit_rules()
+    if head not in rules:
+        rules.append(head)
+        set_schema_meta(_AUDIT_RULES_KEY, json.dumps(rules,
+                                                    ensure_ascii=False))
+    return rules
+
+
+def cmd_audit_rules_remove(head):
+    head = str(head or "").lstrip("/").strip().lower()
+    rules = [r for r in cmd_audit_rules() if r != head]
+    set_schema_meta(_AUDIT_RULES_KEY, json.dumps(rules, ensure_ascii=False))
+    return rules
+
+
+def append_cmd_reply(chat_id, msg_id, text, sep=None):
+    """把一段回复/后续通知追加进台账行的 reply_text（截断保护）。"""
+    if not text:
+        return
+    sep = sep or _AUDIT_REPLY_SEP
+    def do(conn):
+        row = _execute(conn, "SELECT reply_text FROM cmd_ledger "
+                       "WHERE chat_id=? AND msg_id=?",
+                       (chat_id, msg_id)).fetchone()
+        if row is None:
+            return 0
+        cur = (row["reply_text"] or "")
+        new = (cur + sep + text) if cur else text
+        if len(new) > _AUDIT_REPLY_MAX:
+            new = new[:_AUDIT_REPLY_MAX] + "…（截断）"
+        _execute(conn, "UPDATE cmd_ledger SET reply_text=? "
+                 "WHERE chat_id=? AND msg_id=?", (new, chat_id, msg_id))
+        return 1
+    _write(do, "追加指令审计回复")
+
+
+def _audit_keywords(cmd_text):
+    """从命令文本提取关联关键词（参数 token，≥3 字符）。"""
+    toks = str(cmd_text or "").split()
+    return {t.lstrip("/").strip().lower() for t in toks[1:]
+            if len(t.strip()) >= 3} - {"all", "since", "only"}
+
+
+def audit_attach_followup(text, now=None):
+    """通知咽喉点钩子：完成通知含某审计命令的关键词 → 挂进其 reply_text。
+
+    匹配规则：命令参数 token（≥3 字符）出现在通知文本里（不区分大小写）；
+    只看最近 24h 的审计命令行（TTL 过期不关联）。误配仅"多显示一条"，
+    无副作用。"""
+    now = float(now or time.time())
+    rules = set(cmd_audit_rules())
+    if not rules or not text:
+        return 0
+    attached = 0
+    def do(conn):
+        nonlocal attached
+        rows = _execute(
+            conn, "SELECT id, chat_id, msg_id, cmd_text, received_at, "
+            "reply_text FROM cmd_ledger ORDER BY id DESC LIMIT 200"
+        ).fetchall()
+        cut = now - _AUDIT_FOLLOWUP_TTL
+        for r in rows:
+            if (r["received_at"] or 0) < cut:
+                continue
+            head = str(r["cmd_text"] or "").split()[0].lstrip("/").split("@")[0].lower() \
+                if (r["cmd_text"] or "").strip() else ""
+            if head not in rules:
+                continue
+            kws = _audit_keywords(r["cmd_text"])
+            if not kws:
+                continue
+            low = str(text).lower()
+            if not any(k in low for k in kws):
+                continue
+            age_m = int(max(0, now - (r["received_at"] or now)) / 60)
+            frag = f"📎 后续通知（+{age_m}分钟）：{str(text)[:400]}"
+            cur = (r["reply_text"] or "")
+            if frag[:60] in cur:
+                continue       # 同一条通知不重复挂
+            new = (cur + _AUDIT_REPLY_SEP + frag)[:_AUDIT_REPLY_MAX]
+            _execute(conn, "UPDATE cmd_ledger SET reply_text=? "
+                     "WHERE id=?", (new, r["id"]))
+            attached += 1
+        return attached
+    _write(do, "指令审计后续通知关联")
+    return attached
+
+
+def record_panel_audit(cmd_text, reply_text, status):
+    """面板指令中心执行的指令入账（chat_id=0，msg_id 自增段）。
+
+    台账 UNIQUE(chat_id,msg_id)：面板无真实消息 id，用负数自增段避让。"""
+    def do(conn):
+        nxt = _execute(conn, "SELECT COALESCE(MIN(msg_id), 0) - 1 "
+                       "FROM cmd_ledger WHERE chat_id=0").fetchone()[0]
+        cur = _execute(conn, "INSERT INTO cmd_ledger(chat_id, msg_id, "
+                       "cmd_text, status, received_at, executed_at) "
+                       "VALUES (0, ?, ?, ?, ?, ?)",
+                       (nxt, str(cmd_text)[:200], str(status),
+                        int(time.time()), int(time.time())))
+        row_id = cur.lastrowid
+        if reply_text:
+            _execute(conn, "UPDATE cmd_ledger SET reply_text=? WHERE id=?",
+                     (str(reply_text)[:_AUDIT_REPLY_MAX], row_id))
+        return row_id
+    return _write(do, "面板指令入账（审计）")
+
+
+def list_cmd_audit(limit=50):
+    """审计视图：按配置过滤台账行（新→旧）。未配置返回空。"""
+    rules = set(cmd_audit_rules())
+    if not rules:
+        return []
+    rows = list_cmd_ledger(limit=min(500, max(int(limit) * 5, 100)))
+    out = []
+    for r in rows:
+        head = str(r["cmd_text"] or "").split()[0].lstrip("/").split("@")[0].lower() \
+            if (r["cmd_text"] or "").strip() else ""
+        if head in rules:
+            out.append(r)
+        if len(out) >= int(limit):
+            break
+    return out
 
 
 def cmd_ledger_counts():

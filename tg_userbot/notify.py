@@ -40,6 +40,14 @@ async def notify_user(text, link_preview=False, buttons=None):
 
     优先 bot 账号 → 控制面板对话；否则回落主账号 → 收藏夹。
     buttons：可选内联按钮行（rows of Button），走通知链路时一并携带。"""
+    # 指令审计后续通知关联（2026-11-29 owner）：通知文本含审计命令的
+    # 参数关键词 → 挂进该命令台账行的 reply_text（"📎 后续通知"）。
+    # notify_user 是全库完成通知的唯一咽喉点，此处只此一处挂钩。
+    try:
+        from . import runtime_db as _rtdb
+        _rtdb.audit_attach_followup(text)
+    except Exception:
+        pass
     if _bot_can_send():
         sent = await netio.shielded(
             lambda: state.bot_client.send_message(

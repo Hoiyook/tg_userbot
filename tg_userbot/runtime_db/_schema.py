@@ -535,4 +535,6 @@ _SCHEMA = (
         PRIMARY KEY (idx)
     )
     """,
+    # v25：cmd_ledger 的 reply_text 列由 __init__ 迁移块带检查补列
+    # （ALTER 不幂等，不进本清单）。
 )

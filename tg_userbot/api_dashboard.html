@@ -382,9 +382,24 @@
       </div>
       <div class="fb" id="cmdfb">点下面任一指令自动填入，可改参数后执行；结果弹卡显示成败与详情。</div>
     </div>
-    <div id="cmdGroups">加载中…</div>
+    <h2>🔖 指令审计</h2>
+    <div class="chips">
+      <span class="chip" onclick="loadCmdAudit()">🔄 刷新</span>
+      <span class="chip" onclick="toggleCmdManual(this)">📖 指令手册</span>
+    </div>
+    <div class="card">
+      <div class="row">
+        <input type="text" id="auditIn" placeholder="要审计的指令，如 /paw_plan（不带参数）">
+        <button onclick="auditAdd()">添加</button>
+      </div>
+      <div class="fb" id="auditfb">命中配置的指令：bot/面板执行时记录指令、状态与回复（含后续完成通知）。未配置的指令不进表。</div>
+      <div id="auditRules" style="margin-top:6px"></div>
+    </div>
+    <div id="cmdAudit"><div class="note">加载中…</div></div>
+    <div id="cmdManual" style="display:none"></div>
     <div class="note">执行语义 = 在 bot 对话里发这条指令（同一套分发逻辑）；
-      高危指令（/sh 任意命令、/sql、/restart、/up、/paw_cookie）刻意不开放。</div>
+      高危指令（/sh 任意命令、/sqlt、/restart、/up、/paw_cookie）刻意不开放。
+      审计表含直接回复与 📎 后续完成通知；审计配置持久化，重启不丢。</div>
   </section>
 
   <!-- ── 文件管理器 ─────────────────────── -->
@@ -1052,21 +1067,96 @@ async function gumStart() {
     loadGum();
   } catch (e) { setFb("gumfb", false, "❌ " + e); }
 }
+// ── 指令审计（2026-11-29 owner）：配置 + 表格视图 ──
 async function loadCmds() {
+  await Promise.all([loadCmdAudit(), loadAuditRules()]);
+}
+
+async function loadAuditRules() {
   try {
-    const d = await api("/api/commands");
-    if (!d.ok) { document.getElementById("cmdGroups").textContent = d.error; return; }
-    document.getElementById("cmdGroups").innerHTML = d.groups.map(g =>
-      '<h3>' + esc(g.name) + '</h3><div class="card">' +
-      g.items.map(it =>
-        '<div class="crow" onclick="useCmd(\'' +
-        esc(String(it.cmd).replace(/\\/g, "\\\\").replace(/'/g, "\\'")) +
-        '\')">' +
-        '<span class="ccmd">' + esc(it.cmd) + '</span>' +
-        '<span class="cdesc">' + esc(it.desc) + '</span></div>').join("") +
-      '</div>').join("");
-  } catch (e) {
-    document.getElementById("cmdGroups").textContent = "❌ " + e;
+    const d = await api("/api/cmd_audit/rules");
+    const el = document.getElementById("auditRules");
+    const rules = d.rules || [];
+    el.innerHTML = rules.length
+      ? '<div class="dt">已配置：' + rules.map(r =>
+          '<span class="tag t-run" style="margin-right:4px">' + esc(r) +
+          ' <b style="cursor:pointer" onclick="auditDel(\'' + esc(r) +
+          '\')">×</b></span>').join("") + '</div>'
+      : '<div class="dt">尚未配置审计指令——添加后，bot/面板执行该指令即入表</div>';
+  } catch (e) { /* 静默：下一轮刷新 */ }
+}
+
+async function auditAdd() {
+  const v = document.getElementById("auditIn").value.trim();
+  if (!v) { setFb("auditfb", false, "先输入要审计的指令，如 /paw_plan"); return; }
+  try {
+    const d = await api("/api/cmd_audit/rules", {method:"POST",
+      body: JSON.stringify({add: v})});
+    setFb("auditfb", !!d.ok, d.ok ? "已添加审计：" + (d.rules||[]).join(", ")
+                                 : (d.error || "失败"));
+    if (d.ok) { document.getElementById("auditIn").value = ""; loadAuditRules(); }
+  } catch (e) { setFb("auditfb", false, String(e)); }
+}
+
+async function auditDel(r) {
+  try {
+    await api("/api/cmd_audit/rules", {method:"POST",
+      body: JSON.stringify({remove: r})});
+    loadAuditRules();
+  } catch (e) { showResult(false, String(e)); }
+}
+
+async function loadCmdAudit() {
+  const el = document.getElementById("cmdAudit");
+  try {
+    const d = await api("/api/cmd_audit?limit=50");
+    if (!d.ok) { el.innerHTML = '<div class="note">❌ ' + esc(d.error || "") + '</div>'; return; }
+    const rows = d.rows || [];
+    const stTag = {PENDING: ['⏳ 未处理','t-wait'], RUNNING: ['🔄 执行中','t-run'],
+                   SUCCESS: ['✅ 成功','t-run'], FAILED: ['❌ 失败','t-retry'],
+                   CONFIRM: ['⏸ 待确认','t-wait'], STALE: ['⏭ 过期','t-wait']};
+    if (!rows.length) {
+      el.innerHTML = '<div class="note">📭 暂无审计记录——添加配置后在 bot 对话执行对应指令即可</div>';
+      return;
+    }
+    el.innerHTML = rows.map(r => {
+      const [label, cls] = stTag[r.status] || [r.status, 't-wait'];
+      const when = r.executed_at ? new Date(r.executed_at * 1000)
+        .toLocaleString("zh-CN", {hour12:false}) : "";
+      const reply = (r.reply_text || r.error || "").trim();
+      return '<div class="qrow"><div class="info"><div class="nm wrap">' +
+        esc(r.cmd_text) + '</div><div class="dt">' + when +
+        '</div>' + (reply ? '<div class="dt wrap" style="white-space:pre-wrap">' +
+        esc(reply) + '</div>' : "") + '</div>' +
+        '<span class="tag ' + cls + '">' + label + '</span></div>';
+    }).join("");
+  } catch (e) { el.innerHTML = '<div class="note">❌ ' + esc(String(e)) + '</div>'; }
+}
+
+function toggleCmdManual(btn) {
+  const el = document.getElementById("cmdManual");
+  if (!el) return;
+  if (el.style.display === "none") {
+    el.style.display = "block";
+    btn.textContent = "📖 收起手册";
+    if (!el.dataset.loaded) {
+      api("/api/commands").then(d => {
+        if (!d.ok) { el.innerHTML = '<div class="note">❌ ' + esc(d.error||"") + '</div>'; return; }
+        el.innerHTML = d.groups.map(g =>
+          '<h3>' + esc(g.name) + '</h3><div class="card">' +
+          g.items.map(it =>
+            '<div class="crow" onclick="useCmd(\'' +
+            esc(String(it.cmd).replace(/\\/g, "\\\\").replace(/'/g, "\\'")) +
+            '\')">' +
+            '<span class="ccmd">' + esc(it.cmd) + '</span>' +
+            '<span class="cdesc">' + esc(it.desc) + '</span></div>').join("") +
+          '</div>').join("");
+        el.dataset.loaded = "1";
+      }).catch(e => { el.innerHTML = '<div class="note">❌ ' + esc(String(e)) + '</div>'; });
+    }
+  } else {
+    el.style.display = "none";
+    btn.textContent = "📖 指令手册";
   }
 }
 function useCmd(cmd) {

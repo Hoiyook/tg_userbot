@@ -362,6 +362,12 @@ async def handle_command(event, cmd_text):
         await cmdq.record_live(event, cmd_text)
     except Exception:
         pass
+    # 指令审计（2026-11-29 owner）：命中审计配置的命令，包装 reply
+    # 把 bot 回复捕获进台账行（后续完成通知由 notify 咽喉点关联）。
+    try:
+        event = cmdq.audit_reply_wrap(event, cmd_text)
+    except Exception:
+        pass
     try:
         handled = await _handle_command_inner(event, cmd_text)
     finally:

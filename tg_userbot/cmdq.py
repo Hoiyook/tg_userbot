@@ -393,6 +393,41 @@ async def _notify_failed(fails, n):
 # ============================================================
 # 实时路径挂钩：handle_command 执行时入账（在线指令也进台账）
 # ============================================================
+class _AuditReplyProxy:
+    """event.reply 包装：审计命令的每次回复追加进台账行 reply_text。
+
+    其余属性透传原 event（chat_id/message/client 等照常工作）。"""
+
+    def __init__(self, event, chat_id, msg_id):
+        self._ev = event
+        self._chat, self._msg = chat_id, msg_id
+
+    def __getattr__(self, name):
+        return getattr(self._ev, name)
+
+    async def reply(self, payload, **kwargs):
+        out = await self._ev.reply(payload, **kwargs)
+        try:
+            runtime_db.append_cmd_reply(
+                self._chat, self._msg, str(payload or "")[:500])
+        except Exception:
+            pass
+        return out
+
+
+def audit_reply_wrap(event, cmd_text):
+    """命中审计配置 → 返回 reply 捕获代理；否则原样返回（零开销）。"""
+    head = cmd_text.strip().split()[0].lstrip("/").split("@")[0].lower() \
+        if cmd_text.strip() else ""
+    if head not in set(runtime_db.cmd_audit_rules()):
+        return event
+    msg = getattr(event, "message", None)
+    chat_id = getattr(event, "chat_id", None)
+    if msg is None or chat_id is None:
+        return event
+    return _AuditReplyProxy(event, chat_id, msg.id)
+
+
 async def record_live(event, cmd_text):
     """在线执行的指令也入账（幂等）：在线处理过的，回放不会重执行。"""
     try:
