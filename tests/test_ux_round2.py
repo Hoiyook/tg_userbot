@@ -4446,7 +4446,10 @@ class MemoCommandTest(unittest.TestCase):
                      "extract_worker": "115x", "douyin_batch": "dyu",
                      "shell": "sh", "dup_scan": "115dup", "ops_report": "report", "inventory": "115inv",
                      "x_dl": "x", "pixiv_dl": "pixiv", "asmr_dl": "asmr",
-                     "bili_dl": "bili", "pd_dl": "pd", "gum_dl": "gum"}
+                     "bili_dl": "bili", "pd_dl": "pd", "gum_dl": "gum",
+                     # /sql 放开面板（2026-11-29）：dispatch 走
+                     # runtime_db.is_sql_command
+                     "runtime_db": "sql"}
         # /cd2check 写在 botclean 分支体内（共享 is_botclean_command 入口），
         # 其日志行会被 botclean 家族覆盖
         panel = {name for name, _ in b.BOT_COMMANDS}

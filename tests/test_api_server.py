@@ -1076,9 +1076,11 @@ class CommandCenterTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("/paw_plan", names)
         self.assertIn("/listen_add", names)
         self.assertNotIn("/sh", names)
-        self.assertNotIn("/sql", names)
+        # /sql 放开（2026-11-29 owner）：面板可远程诊断查询
+        self.assertIn("/sql", names)
+        self.assertNotIn("/sqlt", names)
         self.assertNotIn("/restart", names)
-        for bad in ("sh", "sql", "sqlt", "restart", "up", "paw_cookie"):
+        for bad in ("sh", "sqlt", "restart", "up", "paw_cookie"):
             self.assertIn(bad, data["excluded"])
         # 组顺序按 _GROUP_ORDER（有内容的组）
         self.assertEqual(data["groups"][0]["name"], "📊 监控与查询")
@@ -1088,12 +1090,35 @@ class CommandCenterTest(unittest.IsolatedAsyncioTestCase):
         await client.start_server()
         try:
             resp = await client.post("/api/cmd",
-                                     data=json.dumps({"cmd": "/sql select 1"}))
+                                     data=json.dumps(
+                                         {"cmd": "/sqlt add x select 1"}))
             self.assertEqual(resp.status, 403)
             data = await resp.json()
         finally:
             await client.close()
         self.assertIn("不开放", data["error"])
+
+    async def test_cmd_allows_sql_read(self):
+        """/sql 放开（2026-11-29 owner）：面板可远程执行诊断查询。"""
+        import tempfile as _tfd
+        _td = _tfd.mkdtemp(prefix="sql_panel_")
+        self.addCleanup(shutil.rmtree, _td, ignore_errors=True)
+        _rt = runtime_db_mod
+        _rt.close_db()
+        self.addCleanup(_rt.close_db)
+        _rt.init_db(os.path.join(_td, "tg.db"))
+        client = make_client()
+        await client.start_server()
+        try:
+            resp = await client.post("/api/cmd",
+                                     data=json.dumps(
+                                         {"cmd": "/sql SELECT 1 AS one"}))
+            self.assertEqual(resp.status, 200)
+            data = await resp.json()
+        finally:
+            await client.close()
+        self.assertTrue(data.get("ok"), data)
+        self.assertIn("one", data.get("text") or data.get("replies", [""])[0])
 
     async def test_cmd_rejects_unknown(self):
         client = make_client()

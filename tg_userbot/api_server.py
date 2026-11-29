@@ -2231,8 +2231,12 @@ async def handle_paw_backfill(request):
 #   * 回复不进 Telegram（_HeadlessEvent.reply 捕获后原样返回），
 #     cmdq 台账因无真实对话自动跳过（handle_command 内部 try/except）。
 
+# /sql 放开（2026-11-29 owner 指令）：面板有 token 鉴权 + 仅 owner 可达，
+# 诊断 SELECT / PRAGMA 远程可用；写语句立即生效无撤销，面板输入时自斟酌。
+# 其余（/sh 任意 shell、/sqlt 模板管理、/restart 杀本体、/up 上传、
+# /paw_cookie 输入窗口流程）维持排除。
 _CMD_EXCLUDED = frozenset({
-    "sh", "sql", "sqlt", "restart", "up", "paw_cookie",
+    "sh", "sqlt", "restart", "up", "paw_cookie",
 })
 
 

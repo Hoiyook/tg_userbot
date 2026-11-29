@@ -146,7 +146,10 @@ ALL = (
     Command("retry_del", "监控查询", "/retry；/retry_all；/retry_del 序号 —— 待重试", "从待重试移除：/retry_del 序号", False),
     Command("setcleartime", "工具/系统", "/clean｜/clearmsg｜/setcleartime 30s|1m|1h|off", None, False),
     Command("sh", "工具/系统", "/sh [命令]；/sh cd 目录 —— 命令行（黑名单纪律）", "命令行：执行 shell 命令，如 /sh ls", True),
-    Command("sql", "工具/系统", "/sql 一条SQL —— 诊断控制台", None, False),
+    # /sql 放开面板（2026-11-29 owner）：诊断 SELECT/PRAGMA 远程可用；
+    # 写语句立即生效无撤销。android_block 保持 False（面板/套壳同源开放）。
+    Command("sql", "工具/系统", "/sql 一条SQL —— 诊断控制台",
+            "/sql 一条SQL —— 直接执行（写语句立即生效，无撤销）", False),
     Command("sqlt", "工具/系统", "/sqlt 列表｜/sqlt_add 名 SQL｜/sqlt_del 名｜/sqlt 名", "SQL 查询模板列表", False),
     Command("sqlt_add", "工具/系统", "/sqlt 列表｜/sqlt_add 名 SQL｜/sqlt_del 名｜/sqlt 名", "保存 SQL 模板：/sqlt_add 名字 SQL", False),
     Command("sqlt_del", "工具/系统", "/sqlt 列表｜/sqlt_add 名 SQL｜/sqlt_del 名｜/sqlt 名", "删除 SQL 模板：/sqlt_del 名字", False),
