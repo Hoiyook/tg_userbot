@@ -482,37 +482,45 @@ class WorkerFrameworkTest(_AsmrDbTestCase):
         self.assertGreater(w.recover_seconds, 0,
                            "asmr 必须开周期恢复（挂死任务回 PENDING）")
 
-    def test_frozen_mount_copy_times_out_to_transient(self):
-        """看门狗：拷贝无进展超限 → TimeoutError → 走瞬时退避不占上限。"""
+    def test_cross_volume_copy_stall_times_out_to_transient(self):
+        """落盘（2026-11-30 起本地 ASMR_LOCAL_DIR）：同卷走原子 rename；
+        跨卷 rename 报 EXDEV 才退回拷贝看门狗——拷贝无进展超限 →
+        TimeoutError → 走瞬时退避不占上限（原挂载冻结防线留给这种边角）。"""
         import asyncio
+        import errno
         import threading
         runtime_db.enqueue_asmr_task(410001, "冻")
         task = runtime_db.claim_next_asmr_task()
         gate = threading.Event()
 
-        def frozen_download(url, dest, expected=None):
-            return 123          # 下载秒成，卡点在挂载拷贝
+        def quick_download(url, dest, expected=None):
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            with open(dest, "wb") as f:
+                f.write(b"x" * 123)
+            return 123
 
         def frozen_copy(src, dst):
-            gate.wait(3)        # 模拟 FUSE 冻结：dst 永不增长
+            gate.wait(3)        # 模拟目标盘冻结：dst 永不增长
 
         info = {"title": "T", "circle": "C",
                 "files": [{"path": "a.wav", "size": 123, "url": "u"}]}
+
+        def exdev(src, dst):
+            raise OSError(errno.EXDEV, "cross-device link")
 
         async def drive():
             with mock.patch.object(asmr_dl, "fetch_work_info_blocking",
                                    return_value=info), \
                  mock.patch.object(asmr_dl, "download_file_blocking",
-                                   side_effect=frozen_download), \
+                                   side_effect=quick_download), \
                  mock.patch.object(asmr_dl, "_copy_file",
                                    side_effect=frozen_copy), \
-                 mock.patch("tg_userbot.extract_worker.mount_of",
-                                   return_value=self.dir), \
+                 mock.patch.object(asmr_dl.os, "replace", side_effect=exdev), \
+                 mock.patch.object(config, "ASMR_LOCAL_DIR",
+                                   os.path.join(self.dir, "dest")), \
                  mock.patch.object(config, "ASMR_COPY_CHECK_SECONDS", 0.05), \
                  mock.patch.object(config, "ASMR_COPY_STALL_SECONDS", 0.15), \
-                 mock.patch.object(config, "ASMR_THROTTLE_SECONDS", 0.0), \
-                 mock.patch.object(asmr_dl, "_wait_remote_file",
-                                   new=mock.AsyncMock(return_value=True)):
+                 mock.patch.object(config, "ASMR_THROTTLE_SECONDS", 0.0):
                 try:
                     await asmr_dl._run_one(task)
                 finally:
@@ -522,6 +530,60 @@ class WorkerFrameworkTest(_AsmrDbTestCase):
         self.assertEqual(after["status"], runtime_db.ASMR_PENDING,
                          "瞬时故障应退避回 PENDING，不 FAILED")
         self.assertIn("挂载冻结", after["error"])
+
+    def test_lands_in_local_dir_by_rename(self):
+        """落盘位置 = ASMR_LOCAL_DIR/<站点 RJ 号>/<原目录树>（owner 2026-11-30
+        定档：本地 V1/asmr，不走 115）。同卷必须走 rename——不经过拷贝
+        看门狗、staging 文件被移走而非复制。"""
+        import asyncio
+        runtime_db.enqueue_asmr_task(410002, "落盘")
+        task = runtime_db.claim_next_asmr_task()
+        dest_root = os.path.join(self.dir, "asmr_dest")
+        stage_root = os.path.join(self.dir, "asmr_stage")
+        seen = {}
+
+        def fake_download(url, dest, expected=None):
+            seen["staging"] = dest
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            with open(dest, "wb") as f:
+                f.write(b"y" * 10)
+            return 10
+
+        info = {"title": "T", "circle": "C", "source_id": "RJ0410002",
+                "files": [{"path": "disc1/b.wav", "size": 10, "url": "u"}]}
+
+        async def no_copy(*a, **k):
+            raise AssertionError("同卷落盘应 rename，不该走拷贝看门狗")
+
+        with mock.patch.object(asmr_dl, "fetch_work_info_blocking",
+                               return_value=info), \
+                mock.patch.object(asmr_dl, "download_file_blocking",
+                                  side_effect=fake_download), \
+                mock.patch("tg_userbot.task_worker.copy_with_watchdog",
+                           new=no_copy), \
+                mock.patch.object(config, "ASMR_LOCAL_DIR", dest_root), \
+                mock.patch.object(config, "RUNTIME_DIR", stage_root), \
+                mock.patch.object(config, "ASMR_THROTTLE_SECONDS", 0.0):
+            out = asyncio.run(asmr_dl._process_task(task))
+        # 目录名用站点 8 位编号（与盘上既有 RJ 前缀约定一致）
+        self.assertEqual(out["dest_dir"], os.path.join(dest_root, "RJ0410002"))
+        self.assertNotIn("remote_dir", out)
+        self.assertNotIn("uploaded", out)
+        landed = os.path.join(dest_root, "RJ0410002", "disc1", "b.wav")
+        self.assertTrue(os.path.isfile(landed), "文件必须落在本地目录")
+        self.assertEqual(os.path.getsize(landed), 10)
+        self.assertFalse(os.path.exists(seen["staging"]),
+                         "rename 后 staging 不留副本")
+        # 幂等：再跑一遍，已就位文件直接跳过、不触网
+        with mock.patch.object(asmr_dl, "fetch_work_info_blocking",
+                               return_value=info), \
+                mock.patch.object(asmr_dl, "download_file_blocking",
+                                  side_effect=AssertionError("不该重下")), \
+                mock.patch.object(config, "ASMR_LOCAL_DIR", dest_root), \
+                mock.patch.object(config, "RUNTIME_DIR", stage_root), \
+                mock.patch.object(config, "ASMR_THROTTLE_SECONDS", 0.0):
+            out2 = asyncio.run(asmr_dl._process_task(task))
+        self.assertEqual(out2["files"], 1)
 
 
 class DownloadStallWatchdogTest(unittest.TestCase):
@@ -660,6 +722,9 @@ class FetchBudgetTest(_AsmrDbTestCase):
             out = asyncio.run(asmr_dl.command_reply("/asmr RJ999004"))
         self.assertIn("已入队 #999004", out)
         sp.assert_called()
+        # 回执里的位置必须是真实落盘目录（本地 V1/asmr），不能再报 /115open
+        self.assertIn(config.ASMR_LOCAL_DIR + "/RJ999004", out)
+        self.assertNotIn("115open", out)
         self.assertEqual(runtime_db.get_asmr_task(999004)["status"], "PENDING")
 
     def test_normal_fetch_unaffected(self):
@@ -670,25 +735,27 @@ class FetchBudgetTest(_AsmrDbTestCase):
         runtime_db.enqueue_asmr_task(999002, title="T", circle="",
                                      total_files=0, size_bytes=0)
 
-        async def fake_dl(*a, **k):
-            return ("done", 10, None)
-
-        async def fake_cp(*a, **k):
+        def fake_dl(url, dest, expected=None):     # 同步层（线程里跑）
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            with open(dest, "wb") as f:
+                f.write(b"x" * 10)
             return 10
 
+        stage_root = os.path.join(self.dir, "stage")
         with mock.patch.object(asmr_dl, "fetch_work_info_blocking",
                                return_value=info), \
-                mock.patch.object(task_worker, "download_with_watchdog",
-                                  new=fake_dl), \
-                mock.patch.object(task_worker, "copy_with_watchdog",
-                                  new=fake_cp), \
-                mock.patch("tg_userbot.extract_worker.mount_of",
-                           return_value=self.dir), \
-                mock.patch.object(config, "ASMR_THROTTLE_SECONDS", 0.0), \
-                mock.patch.object(asmr_dl, "_wait_remote_file",
-                                  new=mock.AsyncMock(return_value=True)):
+                mock.patch.object(asmr_dl, "download_file_blocking",
+                                  side_effect=fake_dl), \
+                mock.patch.object(config, "ASMR_LOCAL_DIR", self.dir), \
+                mock.patch.object(config, "RUNTIME_DIR", stage_root), \
+                mock.patch.object(config, "ASMR_THROTTLE_SECONDS", 0.0):
             out = asyncio.run(asmr_dl._process_task(task))
         self.assertEqual(out["files"], 1)
+        self.assertTrue(os.path.isfile(os.path.join(self.dir, "RJ999002",
+                                                    "a.wav")))
+        self.assertFalse(os.path.exists(os.path.join(stage_root, "asmr",
+                                                     "999002", "a.wav")),
+                         "rename 落盘后 staging 不留副本")
 
 
 class SizeDriftTest(unittest.TestCase):
@@ -790,8 +857,8 @@ class OrphanSocketCleanupTest(unittest.TestCase):
 
 
 class StagingReuseTest(_AsmrDbTestCase):
-    """拷贝被打断转重试后，staging 里已对账完的文件直接补拷贝，
-    不重新下载（2026-11-28：挂载冻结 900s 一弃，20MB 就白拉一遍）。"""
+    """落盘被打断转重试后，staging 里已对账完的文件直接补落盘，
+    不重新下载（2026-11-28：拷贝 900s 一弃，20MB 就白拉一遍）。"""
 
     def test_complete_staging_file_skips_download(self):
         from tg_userbot import task_worker
@@ -812,23 +879,20 @@ class StagingReuseTest(_AsmrDbTestCase):
         async def fake_dl(*a, **k):
             raise AssertionError("staging 已有对账文件，不该再下载")
 
-        async def fake_cp(*a, **k):
-            return 10
-
         with mock.patch.object(asmr_dl, "fetch_work_info_blocking",
                                return_value=info), \
                 mock.patch.object(task_worker, "download_with_watchdog",
                                   new=fake_dl), \
-                mock.patch.object(task_worker, "copy_with_watchdog",
-                                  new=fake_cp), \
                 mock.patch.object(config, "RUNTIME_DIR", stage_root), \
-                mock.patch("tg_userbot.extract_worker.mount_of",
-                           return_value=self.dir), \
-                mock.patch.object(config, "ASMR_THROTTLE_SECONDS", 0.0), \
-                mock.patch.object(asmr_dl, "_wait_remote_file",
-                                  new=mock.AsyncMock(return_value=True)):
+                mock.patch.object(config, "ASMR_LOCAL_DIR", self.dir), \
+                mock.patch.object(config, "ASMR_THROTTLE_SECONDS", 0.0):
             out = asyncio.run(asmr_dl._process_task(task))
         self.assertEqual(out["files"], 1)
+        landed = os.path.join(self.dir, "RJ999003", "a.wav")
+        self.assertTrue(os.path.isfile(landed), "staging 文件应补落盘")
+        with open(landed, "rb") as f:
+            self.assertEqual(f.read(), b"1234567890", "内容原样搬过去")
+        self.assertFalse(os.path.exists(staging_a), "rename 后 staging 清空")
 
 
 class CdnProxyFallbackTest(unittest.TestCase):

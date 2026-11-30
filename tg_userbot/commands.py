@@ -306,7 +306,7 @@ def _help_text():
         "/manual —— 下载链路操作指引（完整机制文档）\n"
         "/115x 状态｜/115x stop 暂停｜/115x start 恢复\n"
         "/wnacg <地址|aid> [作者] —— wnacg 漫画→115 漫画[/<作者>]→自动解压\n"
-        "/asmr <asmr-300链接|RJ号> [only 关键词] —— 音声作品→115 声音/asmr/RJ号/"
+        "/asmr <asmr-300链接|RJ号> [only 关键词] —— 音声作品→本地 V1/asmr/RJ号/"
         "/cmdq [成功|失败|待执行] —— 指令台账（离线回放执行情况）\n"
         "/ehentai <画廊URL> [作者] —— 种子优先，无种子走原包→漫画/作者\n"
         "/paw offline <磁链|种子> [作者] —— 离线到 漫画/<作者>/（缺省云下载）\n"
@@ -835,7 +835,7 @@ async def _handle_command_inner(event, cmd_text):
         return True
 
     if asmr_dl.is_asmr_command(cmd_text):
-        # asmr-300/Kikoeru 音声：链接/RJ号入队，串行下载→115 声音/asmr/
+        # asmr-300/Kikoeru 音声：链接/RJ号入队，串行下载→本地 V1/asmr/
         logger.info(f"执行命令：{cmd_text[:60]}")
         await _reply(event, await asmr_dl.command_reply(cmd_text))
         return True

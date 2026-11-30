@@ -1,4 +1,4 @@
-"""asmr-300 / Kikoeru 音声下载（/asmr）——链接入队 → 串行逐文件 → 115。
+"""asmr-300 / Kikoeru 音声下载（/asmr）——链接入队 → 串行逐文件 → 本地 V1/asmr。
 
 2026-10-26 实测定稿的链路（调研报告 docs/plan/ASMR300接入调研.md）：
 
@@ -11,15 +11,19 @@
     逐文件 GET mediaDownloadUrl（raw CDN：直连可用、支持 Range 断点续传、
       **不支持 HEAD**——死链预检只能 Range GET；直链嵌首次入库日期，
       永远取 API 返回原文、绝不自己拼）
-      ↓ 本地 staging（.part 续传）→ 按 API size 对账 → 拷进挂载
-    /115open/声音/asmr/RJ号/<原目录树>/（盘上既有约定），CD2 后台上传 115
+      ↓ 本地 staging（.part 续传）→ 按 API size 对账 → 同卷 rename 落盘
+    ASMR_LOCAL_DIR/RJ号/<原目录树>/（DATA_ROOT/asmr；2026-11-30 owner 定档：
+    本地 V1，不走 115——与 11-23 wnacg 改本地同一决定。此前映射到 CD2 挂载
+    /115open/声音/asmr，而 CLOUD_MOUNT_BASE 指向的 /Volumes/CloudDrive 早已
+    不是挂载，3 部 5.7GB 默默落进系统盘普通目录、通知却报 /115open 路径）
 
 纪律：串行一次一部 + 文件间节流 ASMR_THROTTLE_SECONDS（社区公益库）；
-RJ 主键判重（重复发链接直接回执已有）；幂等（挂载上同名同尺寸文件直接
+RJ 主键判重（重复发链接直接回执已有）；幂等（落盘目录同名同尺寸文件直接
 跳过，重启/重投天然续跑）；长作品逐文件续租（单部可达数 GB，不续租会
 被 /health 误报过期租约）。
 """
 import asyncio
+import errno
 import os
 import re
 import time
@@ -334,34 +338,30 @@ def _download_once(url, part, proxy=None):
 # ============================================================
 # 115 落盘
 # ============================================================
-def _remote_size_blocking(name, remote_dir):
-    """gRPC 列目录找文件尺寸；目录不存在/不可读一律 None（= 不在）。"""
-    from . import cd2_api
+async def _place_file(local, target, expected, rj):
+    """staging → 落盘目录（2026-11-30 起本地 ASMR_LOCAL_DIR，不走 115）。
+
+    staging 在 RUNTIME_DIR/asmr/、落盘在 DATA_ROOT/asmr/，同一卷 → 直接
+    os.replace：原子、零拷贝、不占双份空间，也没有 FUSE 冻结可等。跨卷
+    （DATA_ROOT 与 RUNTIME_DIR 被配到不同盘）rename 报 EXDEV，退回带看
+    门狗的拷贝——那是原来挂载路径的保护，留给这种边角部署。"""
     try:
-        listing = cd2_api.list_remote_dir(remote_dir, limit=500)
-    except Exception:
-        return None
-    if listing is None:
-        return None
-    for n, s, _d in listing:
-        if n == name:
-            return int(s)
-    return None
-
-
-async def _wait_remote_file(name, expect, remote_dir):
-    """收尾等 CD2 把最后一个文件传上 115（best-effort，超时不算失败——
-    挂载写入已落、CD2 后台队列自会传完）。"""
-    for i in range(int(config.ASMR_UPLOAD_WAIT_TRIES)):
-        # 专用池：gRPC 列目录也曾在默认池里排不上队（同 command_reply）
-        size = await asyncio.get_event_loop().run_in_executor(
-            _asmr_pool(), _remote_size_blocking, name, remote_dir)
-        if size is not None and size == int(expect):
-            return True
-        if i % 8 == 7:
-            logger.info(f"🎧 等 115 后台上传：{name}（第 {i + 1} 轮）")
-        await asyncio.sleep(float(config.ASMR_UPLOAD_WAIT_GAP_SECONDS))
-    return False
+        os.replace(local, target)
+        return "rename"
+    except OSError as e:
+        if e.errno != errno.EXDEV:
+            raise
+    from .task_worker import copy_with_watchdog
+    await copy_with_watchdog(
+        local, target, expected,
+        check=float(getattr(config, "ASMR_COPY_CHECK_SECONDS", 60)),
+        stall=float(getattr(config, "ASMR_COPY_STALL_SECONDS", 900)),
+        copy_fn=_copy_file, label=f"🎧 RJ{rj}", executor=_asmr_pool())
+    try:
+        os.remove(local)
+    except OSError:
+        pass
+    return "copy"
 
 
 def _copy_file(src, dst):
@@ -434,7 +434,7 @@ def _kill_orphan_sockets():
 
 
 async def _process_task(task):
-    """处理一部：拉文件树 → 逐文件下载（幂等跳过已就位）→ 拷挂载 → 续租。"""
+    """处理一部：拉文件树 → 逐文件下载（幂等跳过已就位）→ 落本地盘 → 续租。"""
     rj = task["rj"]
     only = (task.get("only_filter") or "").strip() or None
     # 拉文件树必须有协程侧兜底（2026-11-27 实测：worker 卡在"开始"后
@@ -462,26 +462,22 @@ async def _process_task(task):
     runtime_db.update_asmr_task(rj, title=info["title"], circle=info["circle"],
                                 total_files=len(files), size_bytes=total)
 
-    from .extract_worker import mount_of
+    # 落盘（2026-11-30 owner 定档）：本地 ASMR_LOCAL_DIR（DATA_ROOT/asmr），
+    # 不走 115 挂载。此前经 mount_of 映射到 CLOUD_MOUNT_BASE，而那个路径
+    # 早已不是挂载（CD2 改挂 /Volumes/115open）——3 部 5.7GB 默默落进系统盘
+    # 的普通目录，通知却报 /115open 路径。本地盘没有"挂载不在"的中间态。
     folder = _folder_name(rj, info.get("source_id"))
-    remote_dir = f"{config.ASMR_REMOTE_DIR}/{folder}"
-    mount_dir = mount_of(remote_dir)
-    if mount_dir is None:
-        raise RuntimeError(f"挂载不可用：{remote_dir}"
-                           "（CD2/挂载死了，稍后自动重试）")
-    # 目录先建再写：CD2 的挂载 makedirs 即建远端目录，后续 gRPC 对账
-    # 才有处可查（wnacg 首跑同款坑）
-    os.makedirs(mount_dir, exist_ok=True)
+    dest_dir = os.path.join(config.ASMR_LOCAL_DIR, folder)
+    os.makedirs(dest_dir, exist_ok=True)
     staging = os.path.join(config.RUNTIME_DIR, "asmr", str(rj))
-    # 看门狗双层防线（2026-10-26 生产事故）：download_with_watchdog 兜
-    # 同步层挂死（DNS/连接零字节零超时，.part 冻结 13 分钟）；copy_
-    # with_watchdog 兜 FUSE 冻结——协程侧监控文件增长，弃线程转重试
-    from .task_worker import copy_with_watchdog, download_with_watchdog
+    # 看门狗（2026-10-26 生产事故）：download_with_watchdog 兜同步层挂死
+    # （DNS/连接零字节零超时，.part 冻结 13 分钟）
+    from .task_worker import download_with_watchdog
 
     done = 0
     reused = 0
     for f in files:
-        target = os.path.join(mount_dir, f["path"])
+        target = os.path.join(dest_dir, f["path"])
         if os.path.isfile(target) and os.path.getsize(target) == f["size"]:
             done += 1
             continue   # 幂等：重启/重投续跑，已就位的文件不重下
@@ -491,9 +487,9 @@ async def _process_task(task):
         _CURRENT.update({"rj": rj, "title": info["title"], "stage":
                          f"{done + 1}/{len(files)}"
                          f" {os.path.basename(f['path'])[:32]}"})
-        # staging 复用（2026-11-28）：拷贝被挂载冻结打断转重试后，已下完
-        # 的文件还在 staging（大小对账过的）——直接跳过下载只补拷贝，
-        # 别把 20MB 从头再拉一遍（CDN 慢时那是 5 分钟）
+        # staging 复用（2026-11-28）：落盘被打断转重试后，已下完的文件还在
+        # staging（大小对账过的）——直接跳过下载只补落盘，别把 20MB 从头
+        # 再拉一遍（CDN 慢时那是 5 分钟）
         if os.path.isfile(local) and os.path.getsize(local) == f["size"]:
             reused += 1
             logger.info(f"🎧 [RJ{rj}] staging 复用："
@@ -505,15 +501,7 @@ async def _process_task(task):
                 stall=float(getattr(config, "ASMR_DL_STALL_SECONDS", 240)),
                 download_fn=download_file_blocking, label=f"🎧 RJ{rj}",
                 executor=_asmr_pool())
-        await copy_with_watchdog(
-            local, target, f["size"],
-            check=float(getattr(config, "ASMR_COPY_CHECK_SECONDS", 60)),
-            stall=float(getattr(config, "ASMR_COPY_STALL_SECONDS", 900)),
-            copy_fn=_copy_file, label=f"🎧 RJ{rj}", executor=_asmr_pool())
-        try:
-            os.remove(local)
-        except OSError:
-            pass
+        await _place_file(local, target, f["size"], rj)
         done += 1
         runtime_db.update_asmr_task(rj, done_files=done)
         try:
@@ -522,14 +510,16 @@ async def _process_task(task):
             pass
         await asyncio.sleep(float(config.ASMR_THROTTLE_SECONDS))
 
-    # 收尾 best-effort 等最后一个文件上云（其余文件 CD2 队列自会传完）
-    last = files[-1]
-    last_dir = f"{remote_dir}/{os.path.dirname(last['path'])}".rstrip("/")
-    uploaded = await _wait_remote_file(os.path.basename(last["path"]),
-                                       last["size"], last_dir)
+    # 清掉空 staging 目录（续传用的 .part 已全部落盘）
+    try:
+        for dp, dn, fn in os.walk(staging, topdown=False):
+            if not fn and not dn:
+                os.rmdir(dp)
+    except OSError:
+        pass
     return {"files": done, "total": len(files), "size": total,
             "title": info["title"], "circle": info["circle"],
-            "remote_dir": remote_dir, "uploaded": uploaded}
+            "dest_dir": dest_dir}
 
 
 # ============================================================
@@ -555,17 +545,15 @@ async def _run_one(task):
             f"{time.strftime('%Y-%m-%d %H:%M:%S')} | asmr | "
             f"{title}（{result['files']} 文件）| "
             f"{format_size(result['size'])} | 来源：asmr下载")
-        up_note = "" if result["uploaded"] else \
-            "（最后一个文件仍在 CD2 后台上传队列，稍后自会传完）"
         logger.info(f"🎧 [RJ{rj}] 完成：{title}"
                     f"（{result['files']} 文件 / {format_size(result['size'])}）")
         try:
             await notify.notify_user(
-                f"🎧 ASMR 作品已下载完成{up_note}\n\n"
+                f"🎧 ASMR 作品已下载完成\n\n"
                 f"{result['title']}\n"
                 + (f"社团：{result['circle']}\n" if result["circle"] else "")
                 + f"文件：{result['files']} 个｜{format_size(result['size'])}\n"
-                f"位置：{result['remote_dir']}/")
+                f"位置：{result['dest_dir']}/")
         except Exception:
             pass
     except asyncio.CancelledError:
@@ -643,7 +631,7 @@ class _AsmrWorker(SerialTaskWorker):
         return (f"🎧 asmr worker 已启动（串行一次一部，"
                 f"文件节流 {config.ASMR_THROTTLE_SECONDS}s，"
                 f"API {config.ASMR_API_BASE}，"
-                f"落 {config.ASMR_REMOTE_DIR}）")
+                f"落 {config.ASMR_LOCAL_DIR}）")
 
 
 _WORKER = _AsmrWorker()
@@ -755,8 +743,8 @@ async def command_reply(cmd_text):
             only_filter=only, total_files=len(files), size_bytes=total):
         return (f"{TEXT_PREFIX} #{rj} 已在队列"
                 f"：{runtime_db.get_asmr_task(rj).get('title') or ''}")
-    where = (f"{config.ASMR_REMOTE_DIR}/"
-             f"{_folder_name(rj, info.get('source_id'))}/")
+    where = os.path.join(config.ASMR_LOCAL_DIR,
+                         _folder_name(rj, info.get("source_id"))) + "/"
     return (f"{TEXT_PREFIX} 📥 已入队 #{rj} → {where}\n"
             f"{info['title']}\n"
             + (f"社团：{info['circle']}\n" if info["circle"] else "")

@@ -1721,7 +1721,11 @@ WNACG_UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
 ASMR_API_BASE = ((os.environ.get("TG_ASMR_API") or "").strip()
                  or (_SECRET_CONFIG.get("asmr") or {}).get("api_base")
                  or "https://api.asmr-200.com").rstrip("/")
-ASMR_REMOTE_DIR = "/115open/声音/asmr"   # 落盘：声音/asmr/RJ号/（盘上既有约定）
+# 落盘（2026-11-30 owner 定档）：本地 DATA_ROOT/asmr/RJ号/<原目录树>/，不走
+# 115（与 11-23 wnacg 改本地 V1 同一决定）。此前映射到 CD2 挂载
+# /115open/声音/asmr，而 CLOUD_MOUNT_BASE 指向的 /Volumes/CloudDrive 早已
+# 不是挂载——3 部 5.7GB 默默落进系统盘普通目录，通知却报 /115open 路径。
+ASMR_LOCAL_DIR = os.path.join(DATA_ROOT, "asmr")
 ASMR_THROTTLE_SECONDS = 3.0              # 相邻文件间隔（社区公益库，克制）
 ASMR_FETCH_TIMEOUT_SECONDS = 25          # API 元数据/文件树超时
 # 拉文件树的协程级总预算（2026-11-27：socks 代理下连接挂死不吃 httpx
@@ -1729,11 +1733,10 @@ ASMR_FETCH_TIMEOUT_SECONDS = 25          # API 元数据/文件树超时
 ASMR_FETCH_BUDGET_SECONDS = 120.0
 ASMR_FILE_TIMEOUT_SECONDS = 60.0         # 单文件下载读超时（流式分块）
 ASMR_MAX_ATTEMPTS = 5                    # 作品级失败重试上限（瞬时故障不占）
-ASMR_UPLOAD_WAIT_TRIES = 40              # 收尾等 CD2 后台上传的轮数
-ASMR_UPLOAD_WAIT_GAP_SECONDS = 15.0      # 轮间隔（合计约 10 分钟封顶）
 ASMR_ACCEPT_LANGUAGE = "zh-CN,zh;q=0.9"  # www 拦 en 头；API 统一带上防镜像收紧
-ASMR_COPY_CHECK_SECONDS = 60         # 挂载拷贝看门狗：轮询 dst 增长周期
-ASMR_COPY_STALL_SECONDS = 900        # 无进展超限（FUSE 冻结）→ 转重试
+# 落盘看门狗（仅跨卷落盘退回拷贝时生效：同卷是原子 rename，无需看门狗）
+ASMR_COPY_CHECK_SECONDS = 60         # 拷贝看门狗：轮询 dst 增长周期
+ASMR_COPY_STALL_SECONDS = 900        # 无进展超限 → 转重试
 ASMR_RECOVER_SECONDS = 600           # 周期租约回收间隔（框架调度）
 ASMR_STALL_WINDOW_SECONDS = 60.0     # 下载流速看门狗：观测窗口
 ASMR_STALL_FLOOR_BYTES = 262144      # 窗口内低于此字节数 = CDN 涓流判死

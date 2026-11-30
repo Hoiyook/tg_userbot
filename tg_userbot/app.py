@@ -1939,7 +1939,7 @@ async def main():
         history_recheck_task = None
     # wnacg 漫画 worker（串行下载 → 115 云下载 → /115x 解压管线）
     wnacg_task = None
-    # asmr 音声 worker（串行逐文件 → 115 声音/asmr/RJ号/）
+    # asmr 音声 worker（串行逐文件 → 本地 DATA_ROOT/asmr/RJ号/）
     asmr_task = None
     cmdq_task = None
     health_monitor_task = None
