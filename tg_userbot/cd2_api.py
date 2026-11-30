@@ -73,6 +73,25 @@ def _md():
     return stub, (("authorization", "Bearer " + token),)
 
 
+def _grpc_path(path):
+    """远端路径 → gRPC 路径（2026-12-01 修复：/115x watch 每小时全灭、
+    报告对账永远"未见"的根因）。
+
+    项目内部统一用 "/115open/..." 表示 115 远端路径（与挂载映射同源），
+    但本机 CloudDrive2 的 gRPC 把 "/115open" 当**存储名**，请求里的 path
+    必须是 115 根相对路径：传 "/115open/云下载" 报
+    ``not found "115open" under "/115open"``，传 "/云下载" 正常。
+    实测：GetSubFiles("") 列出存储名 ['115open','V1',...]；
+    GetSubFiles("/") 才是 115 根（含 云下载/声音）。此处在 gRPC 边界归一，
+    业务层继续用 /115open 语义不变。"""
+    p = str(path or "").strip()
+    if p == "/115open":
+        return "/"
+    if p.startswith("/115open/"):
+        return p[len("/115open"):] or "/"
+    return p
+
+
 def backup_tasks():
     """备份任务列表 [{source, destination, enabled}]；CD2 未运行/异常返回 None。"""
     from google.protobuf import empty_pb2
@@ -126,7 +145,7 @@ def find_remote(remote_path, force_refresh=False):
     stub, md = _md()
     try:
         return stub.FindFileByPath(
-            pb.FindFileByPathRequest(path=remote_path),
+            pb.FindFileByPathRequest(path=_grpc_path(remote_path)),
             metadata=md, timeout=20)
     except Exception as e:
         if "not found" in str(e):
@@ -140,7 +159,7 @@ def get_space_info(remote_root="/115open"):
     from .cd2_proto import clouddrive_pb2 as pb
     stub, md = _md()
     try:
-        sp = stub.GetSpaceInfo(pb.FileRequest(path=remote_root),
+        sp = stub.GetSpaceInfo(pb.FileRequest(path=_grpc_path(remote_root)),
                                metadata=md, timeout=30)
         return (sp.totalSpace, sp.usedSpace, sp.freeSpace)
     except Exception as e:
@@ -153,7 +172,8 @@ def list_remote_dir(remote_path, limit=50):
     from .cd2_proto import clouddrive_pb2 as pb
     stub, md = _md()
     try:
-        sub = stub.GetSubFiles(pb.ListSubFileRequest(path=remote_path),
+        sub = stub.GetSubFiles(
+            pb.ListSubFileRequest(path=_grpc_path(remote_path)),
                                metadata=md, timeout=60)
     except Exception as e:
         logger.warning(f"_cd2 列目录失败 {remote_path}：{e}")
@@ -349,7 +369,8 @@ def add_offline_download(urls, to_folder="/115open/云下载"):
     stub, md = _md()
     try:
         r = stub.AddOfflineFiles(
-            pb.AddOfflineFileRequest(urls=urls, toFolder=to_folder),
+            pb.AddOfflineFileRequest(urls=urls,
+                                      toFolder=_grpc_path(to_folder)),
             metadata=md, timeout=30)
         return r.success, (r.errorMessage or "")[:120]
     except Exception as e:
@@ -388,14 +409,14 @@ def scan_remote(root="/115open", progress=None, deadline_s=None):
              "errors_total": 0, "empty_dirs": [], "aborted": False,
              "elapsed_s": 0.0}
     out = []
-    queue = deque([root.rstrip("/")])
+    queue = deque([_grpc_path(root).rstrip("/") or "/"])
     while queue:
         dir_path = queue.popleft()
         aborted_mid = False
         try:
             entries = []
             stream = stub.GetSubFiles(
-                pb.ListSubFileRequest(path=dir_path),
+                pb.ListSubFileRequest(path=_grpc_path(dir_path)),
                 metadata=md, timeout=120)
             for reply in stream:
                 entries.extend(reply.subFiles)
@@ -466,7 +487,7 @@ def delete_remotes(paths):
     out = []
     for p in paths:
         try:
-            r = stub.DeleteFile(pb.FileRequest(path=p),
+            r = stub.DeleteFile(pb.FileRequest(path=_grpc_path(p)),
                                 metadata=md, timeout=60)
             ok = bool(r.success)
             err = "" if ok else (r.errorMessage or "未知错误")[:120]
@@ -543,7 +564,8 @@ def move_remote(path, dest_dir, expected_size=None):
     new_path = f"{dest}/{src.rsplit('/', 1)[-1]}"
     try:
         r = stub.MoveFile(
-            pb.MoveFileRequest(theFilePaths=[src], destPath=dest,
+            pb.MoveFileRequest(theFilePaths=[_grpc_path(src)],
+                               destPath=_grpc_path(dest),
                                conflictPolicy=1,   # Rename：冲突保双方
                                moveAcrossClouds=False,
                                handleConflictRecursively=True),
@@ -579,7 +601,8 @@ def rename_remote(path, new_name, expected_size=None):
     if find_remote(new_path) is not None:
         return False, f"目标名已存在：{new_path}（跳过防覆盖）"
     try:
-        r = stub.RenameFile(pb.RenameFileRequest(theFilePath=src, newName=name),
+        r = stub.RenameFile(pb.RenameFileRequest(
+                                theFilePath=_grpc_path(src), newName=name),
                             metadata=md, timeout=60)
         if not r.success:
             return False, (r.errorMessage or "重命名失败")[:120]
@@ -642,7 +665,7 @@ def list_dir_index(remote_dir):
     try:
         entries = []
         for reply in stub.GetSubFiles(
-                pb.ListSubFileRequest(path=str(remote_dir)),
+                pb.ListSubFileRequest(path=_grpc_path(str(remote_dir))),
                 metadata=md, timeout=120):
             entries.extend(reply.subFiles)
     except Exception as e:

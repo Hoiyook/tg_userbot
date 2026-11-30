@@ -175,9 +175,10 @@ class TasksAndOfflineTest(unittest.TestCase):
                 mock.patch.object(cd2_api, "_md", return_value=(stub, ())):
             ok, err = cd2_api.add_offline_download("magnet:?xt=1")
         self.assertTrue(ok)
-        # toFolder 应指向云下载目录
+        # toFolder 应指向云下载目录；gRPC 线上形态是 115 根相对路径
+        # （2026-12-01：CD2 把 /115open 当存储名，带前缀会 NOT_FOUND）
         req = stub.AddOfflineFiles.call_args[0][0]
-        self.assertEqual(req.toFolder, "/115open/云下载")
+        self.assertEqual(req.toFolder, "/云下载")
         self.assertIn("magnet:", req.urls)
 
     def test_offline_download_error(self):
@@ -263,3 +264,55 @@ class ReadRemoteTextTest(unittest.TestCase):
                         f"超时后调用方又被拖了 {elapsed:.1f}s——"
                         "shutdown(wait=False) 没生效")
         release.set()
+
+
+class GrpcPathNormalizeTest(unittest.TestCase):
+    """2026-12-01：CD2 gRPC 的 115 根是 "/"，项目内部远端路径统一带
+    "/115open" 前缀——gRPC 边界必须剥掉。此前 list/find 传
+    "/115open/云下载" 报 NOT_FOUND，/115x watch 每小时全灭、报告
+    对账永远"未见"（510 条历史解压任务停在 11-11）。"""
+
+    def test_strip_prefix(self):
+        p = cd2_api._grpc_path
+        self.assertEqual(p("/115open/云下载"), "/云下载")
+        self.assertEqual(p("/115open/声音/asmr"), "/声音/asmr")
+        self.assertEqual(p("/115open"), "/")
+        self.assertEqual(p("/115open/"), "/")
+        self.assertEqual(p("/云下载"), "/云下载")     # 已是根相对：原样
+        self.assertEqual(p(""), "")
+
+    def test_list_remote_dir_sends_root_relative_path(self):
+        sent = []
+
+        class _Stub:
+            def GetSubFiles(self, req, metadata=None, timeout=None):
+                sent.append(req.path)
+                return []
+
+        with mock.patch.object(cd2_api, "_md", return_value=(_Stub(), ())):
+            cd2_api.list_remote_dir("/115open/云下载", limit=5)
+        self.assertEqual(sent, ["/云下载"])
+
+    def test_find_remote_sends_root_relative_path(self):
+        sent = []
+
+        class _Stub:
+            def FindFileByPath(self, req, metadata=None, timeout=None):
+                sent.append(req.path)
+                return None
+
+        with mock.patch.object(cd2_api, "_md", return_value=(_Stub(), ())):
+            cd2_api.find_remote("/115open/声音/asmr")
+        self.assertEqual(sent, ["/声音/asmr"])
+
+    def test_scan_remote_root_normalized(self):
+        sent = []
+
+        class _Stub:
+            def GetSubFiles(self, req, metadata=None, timeout=None):
+                sent.append(req.path)
+                return []
+
+        with mock.patch.object(cd2_api, "_md", return_value=(_Stub(), ())):
+            cd2_api.scan_remote("/115open", deadline_s=1)
+        self.assertEqual(sent, ["/"])
