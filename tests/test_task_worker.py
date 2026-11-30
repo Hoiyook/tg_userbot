@@ -202,6 +202,36 @@ class CopyWatchdogTest(unittest.IsolatedAsyncioTestCase):
             await w.copy_with_watchdog(src, dst, 99, check=0.2, stall=1.0,
                                        copy_fn=None, label="T")
 
+    async def test_copy_runs_in_given_executor(self):
+        """executor 参数（2026-11-30）：默认 to_thread 池被 pawchive 占满时
+        拷贝排不上队，看门狗要陪等满 stall 才报"冻结"。专用池必须真的
+        被用上——断言执行线程名。"""
+        import concurrent.futures
+        import os
+        import tempfile
+        import threading
+        w = task_worker
+        d = tempfile.mkdtemp()
+        src = os.path.join(d, "src")
+        open(src, "wb").write(b"abcdef")
+        pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="asmr-io-test")
+        seen = []
+
+        def copy_fn(s, dd):
+            seen.append(threading.current_thread().name)
+            with open(s, "rb") as fi, open(dd, "wb") as fo:
+                fo.write(fi.read())
+
+        try:
+            await w.copy_with_watchdog(
+                src, os.path.join(d, "dst"), 6, check=0.2, stall=1.0,
+                copy_fn=copy_fn, label="T", executor=pool)
+        finally:
+            pool.shutdown(wait=False)
+        self.assertEqual(len(seen), 1)
+        self.assertTrue(seen[0].startswith("asmr-io-test"), seen)
+
 
 class DownloadWatchdogTest(unittest.IsolatedAsyncioTestCase):
     """协程侧 .part 看门狗：同步层挂死（DNS/连接，零字节零超时）时

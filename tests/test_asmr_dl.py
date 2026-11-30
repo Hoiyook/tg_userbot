@@ -615,6 +615,53 @@ class FetchBudgetTest(_AsmrDbTestCase):
         # 且异常类型正确"即可。
         self.assertLess(spent, 3.0)
 
+    def test_command_enqueue_has_budget_and_dedicated_pool(self):
+        """/asmr 命令入口（2026-11-30 owner：发了两条零响应、台账停 RUNNING
+        5 分钟+）。enqueue 的拉元数据此前走默认 to_thread 池且无超时——
+        pawchive 慢 HTTP 把池占满时在队列里永远排不上。必须：走专用池、
+        预算超时回人话而不是挂着。"""
+        import time as _t
+
+        def hang(*a, **k):
+            _t.sleep(1.5)
+            return {"title": "T", "circle": "", "source_id": "",
+                    "files": [{"path": "a.wav", "size": 10, "url": "u"}]}
+
+        seen_pool = []
+        orig = asmr_dl._asmr_pool
+
+        def spy_pool():
+            p = orig()
+            seen_pool.append(p)
+            return p
+
+        with mock.patch.object(asmr_dl, "fetch_work_info_blocking",
+                               side_effect=hang), \
+                mock.patch.object(asmr_dl, "_asmr_pool", side_effect=spy_pool), \
+                mock.patch.object(asmr_dl, "_kill_orphan_sockets"), \
+                mock.patch.object(config, "ASMR_FETCH_BUDGET_SECONDS", 0.2):
+            t0 = _t.monotonic()
+            out = asyncio.run(asmr_dl.command_reply("/asmr RJ999003"))
+            spent = _t.monotonic() - t0
+        self.assertEqual(len(seen_pool), 1, "必须走专用池，不走默认 to_thread")
+        self.assertTrue(seen_pool[0]._thread_name_prefix.startswith("asmr-io"))
+        self.assertIn("拉元数据超过", out)
+        self.assertIn("稍后重发", out)
+        self.assertIsNone(runtime_db.get_asmr_task(999003),
+                         "超时不得入队半截任务")
+
+    def test_command_enqueue_uses_pool_on_success(self):
+        info = {"title": "T", "circle": "C", "source_id": "",
+                "files": [{"path": "a.wav", "size": 10, "url": "u"}]}
+        with mock.patch.object(asmr_dl, "fetch_work_info_blocking",
+                               return_value=info), \
+                mock.patch.object(asmr_dl, "_asmr_pool",
+                                  wraps=asmr_dl._asmr_pool) as sp:
+            out = asyncio.run(asmr_dl.command_reply("/asmr RJ999004"))
+        self.assertIn("已入队 #999004", out)
+        sp.assert_called()
+        self.assertEqual(runtime_db.get_asmr_task(999004)["status"], "PENDING")
+
     def test_normal_fetch_unaffected(self):
         from tg_userbot import task_worker
         info = {"title": "T", "circle": "C", "source_id": "",

@@ -225,7 +225,8 @@ async def download_with_watchdog(url, dest, expected=None, check=30.0,
 
 
 async def copy_with_watchdog(src, dst, expected=None, check=60.0,
-                             stall=900.0, copy_fn=None, label="拷贝"):
+                             stall=900.0, copy_fn=None, label="拷贝",
+                             executor=None):
     """挂载拷贝 + 无进展看门狗（extract 实战版泛化，2026-10-26）。
 
     FUSE 冻结时 read/write 会永久阻塞线程且 to_thread 不可取消——
@@ -233,6 +234,9 @@ async def copy_with_watchdog(src, dst, expected=None, check=60.0,
     stall 秒无增长 → 抛 TimeoutError 走重试（底层线程可能仍阻塞，
     但 worker 不再被拖死）。expected 给定时完成后校验总字节数
     （短读抛 IOError，绝不把残缺副本当成功）。copy_fn(src, dst)。
+    executor：专用线程池（与 download_with_watchdog 同参）——默认池被
+    pawchive 慢 HTTP 占满时拷贝在队列里排不上，看门狗要陪等满 stall
+    才报"冻结"（2026-11-30 实测：25MB 文件下完 4 分钟没开始拷）。
     """
     import os
     if copy_fn is None:
@@ -244,7 +248,11 @@ async def copy_with_watchdog(src, dst, expected=None, check=60.0,
                         break
                     fo.write(b)
         copy_fn = _plain
-    copied = asyncio.ensure_future(asyncio.to_thread(copy_fn, src, dst))
+    if executor is not None:
+        copied = asyncio.ensure_future(
+            asyncio.get_event_loop().run_in_executor(executor, copy_fn, src, dst))
+    else:
+        copied = asyncio.ensure_future(asyncio.to_thread(copy_fn, src, dst))
     stall_acc = 0.0
     last = -1
     logged = 0

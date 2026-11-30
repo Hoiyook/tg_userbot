@@ -353,7 +353,9 @@ async def _wait_remote_file(name, expect, remote_dir):
     """收尾等 CD2 把最后一个文件传上 115（best-effort，超时不算失败——
     挂载写入已落、CD2 后台队列自会传完）。"""
     for i in range(int(config.ASMR_UPLOAD_WAIT_TRIES)):
-        size = await asyncio.to_thread(_remote_size_blocking, name, remote_dir)
+        # 专用池：gRPC 列目录也曾在默认池里排不上队（同 command_reply）
+        size = await asyncio.get_event_loop().run_in_executor(
+            _asmr_pool(), _remote_size_blocking, name, remote_dir)
         if size is not None and size == int(expect):
             return True
         if i % 8 == 7:
@@ -507,7 +509,7 @@ async def _process_task(task):
             local, target, f["size"],
             check=float(getattr(config, "ASMR_COPY_CHECK_SECONDS", 60)),
             stall=float(getattr(config, "ASMR_COPY_STALL_SECONDS", 900)),
-            copy_fn=_copy_file, label=f"🎧 RJ{rj}")
+            copy_fn=_copy_file, label=f"🎧 RJ{rj}", executor=_asmr_pool())
         try:
             os.remove(local)
         except OSError:
@@ -726,8 +728,21 @@ async def command_reply(cmd_text):
             "only_filter") else ""
         return (f"{TEXT_PREFIX} #{rj} 已在队列（{existed['status']}{size}"
                 f"{only_s}）：{existed.get('title') or ''}"[:3900])
+    # 专用池 + 预算（2026-11-30 owner：/asmr 发出去零响应）。此处此前走
+    # 默认 to_thread 池（12 线程）——pawchive 回填/限流下载的慢 HTTP 把池
+    # 占满时，拉元数据在队列里永远排不上：无日志、无回执、台账停 RUNNING
+    # （实测两条 /asmr 卡 5 分钟+，进程里没有任何线程在跑 fetch）。
+    # worker 侧 _process_task 早已改专用池，命令入口漏了。
+    fetch_budget = float(getattr(config, "ASMR_FETCH_BUDGET_SECONDS", 120.0))
     try:
-        info = await asyncio.to_thread(fetch_work_info_blocking, rj)
+        info = await asyncio.wait_for(
+            asyncio.get_event_loop().run_in_executor(
+                _asmr_pool(), fetch_work_info_blocking, rj),
+            timeout=fetch_budget)
+    except asyncio.TimeoutError:
+        _kill_orphan_sockets()
+        return (f"{TEXT_PREFIX} ❌ 拉元数据超过 {int(fetch_budget)}s 无响应"
+                "（代理抖动/站点慢），稍后重发即可")
     except RuntimeError as e:
         return f"{TEXT_PREFIX} ❌ {e}"
     files = apply_only_filter(info["files"], only)
