@@ -258,5 +258,131 @@ class LiveRecordTest(_DbCase):
                          runtime_db.CMD_PENDING)
 
 
+class CrossClientDedupeTest(_DbCase):
+    """2026-11-30 owner 截图：同一指令在面板出现两行、状态还对不上。
+
+    根因：bot 对话在 bot 客户端与主客户端是两套 message id（同一条
+    /x @sadecedennis 实时记 103991、回放记 200971），UNIQUE(chat_id,
+    msg_id) 挡不住；且 bot 实时入账用 MY_ID、回放用 BOT_ID，键也不同。
+    修复：聊天键归一 + msg_date 去重 + 单条异常隔离 + 遗孤补执行。"""
+
+    def setUp(self):
+        super().setUp()
+        self._mark = mock.patch.object(cmdq, "_mark", new=mock.AsyncMock())
+        self._mark.start()
+        self.addCleanup(self._mark.stop)
+        self.executed = []
+
+        async def fake_handle(event, cmd_text):
+            self.executed.append(cmd_text)
+            return True
+
+        async def _setup():
+            from tg_userbot import commands as _c
+            self._h = mock.patch.object(_c, "handle_command",
+                                        side_effect=fake_handle)
+            self._h.start()
+        asyncio.run(_setup())
+        self.addCleanup(lambda: self._h.stop())
+        for name, val in (("client", None), ("bot_client", None),
+                          ("MY_ID", None), ("BOT_ID", None)):
+            self.addCleanup(setattr, state, name, getattr(state, name))
+            setattr(state, name, val)
+
+    def test_same_message_date_dedupes_across_id_spaces(self):
+        md = time.time() - 60
+        self.assertTrue(runtime_db.record_cmd(
+            8942353476, 103991, "/x @a", msg_date=md))
+        self.assertFalse(runtime_db.record_cmd(
+            8942353476, 200971, "/x @a", msg_date=md),
+            "同一消息换 id 空间也必须判重")
+        self.assertEqual(len(runtime_db.list_cmd_ledger()), 1)
+        # 同文本但不同消息（日期不同）→ 正常入账
+        self.assertTrue(runtime_db.record_cmd(
+            8942353476, 200972, "/x @a", msg_date=md + 600))
+        self.assertEqual(len(runtime_db.list_cmd_ledger()), 2)
+
+    def test_live_bot_client_records_under_bot_id(self):
+        bot = object()
+        state.bot_client, state.MY_ID, state.BOT_ID = bot, 5452449426, 8942353476
+
+        class _Ev:
+            chat_id = 5452449426
+            client = bot
+            message = _Msg(103991, "/paw", date=None)
+
+        asyncio.run(cmdq.record_live(_Ev(), "/paw"))
+        self.assertEqual(
+            runtime_db.get_cmd_status(8942353476, 103991)["status"],
+            runtime_db.CMD_RUNNING, "实时入账必须归一到 BOT_ID（与回放同键）")
+        self.assertIsNone(runtime_db.get_cmd_status(5452449426, 103991))
+
+    def test_replay_skips_live_recorded_same_message(self):
+        from datetime import datetime, timezone
+        md = datetime.now(timezone.utc)
+        runtime_db.record_cmd(8942353476, 103991, "/paw",
+                              msg_date=md.timestamp())
+        runtime_db.finish_cmd(8942353476, 103991, runtime_db.CMD_SUCCESS)
+        state.client = _Cli([_Msg(200971, "/paw", date=md)])
+        res = asyncio.run(cmdq.replay_chat(8942353476))
+        self.assertEqual(res["found"], 1)
+        self.assertEqual(self.executed, [], "同一消息不得回放重执行")
+        self.assertEqual(len(runtime_db.list_cmd_ledger()), 1, "不得入第二行")
+
+    def test_relay_replay_route_result_has_no_ok_attr(self):
+        """🛰 回放曾用 res.ok（RouteResult 没这属性）AttributeError 中断
+        整批，后续命令永远停在 PENDING。"""
+        from tg_userbot import routing
+        from datetime import datetime, timezone
+        relay = "🛰 " + "a" * 32 + " https://x.com/i/status/1"
+        state.client = _Cli([_Msg(200971, relay,
+                                  date=datetime.now(timezone.utc))])
+        decision = mock.Mock(handled=True, urls=(), kind="x")
+        with mock.patch.object(routing, "classify", return_value=decision), \
+             mock.patch.object(routing, "execute",
+                               new=mock.AsyncMock(
+                                   return_value=routing.RouteResult(
+                                       kind="x", message="ok"))):
+            res = asyncio.run(cmdq.replay_chat(8942353476))
+        self.assertEqual(res["failed"], 0)
+        self.assertEqual(
+            runtime_db.get_cmd_status(8942353476, 200971)["status"],
+            runtime_db.CMD_SUCCESS)
+
+    def test_single_row_error_does_not_strand_batch(self):
+        from datetime import datetime, timezone
+        now = datetime.now(timezone.utc)
+        state.client = _Cli([_Msg(10, "/stats", date=now),
+                             _Msg(11, "/paw", date=now)])
+        orig = cmdq.execute_ledger_row
+        calls = []
+
+        async def flaky(row, **kw):
+            calls.append(row["cmd_text"])
+            if len(calls) == 1:
+                raise RuntimeError("boom")
+            return await orig(row, **kw)
+
+        with mock.patch.object(cmdq, "execute_ledger_row", side_effect=flaky):
+            res = asyncio.run(cmdq.replay_chat(5452449426))
+        self.assertEqual(res["failed"], 1)
+        self.assertEqual(res["executed"], 1, "第一条炸掉不能连累第二条")
+        self.assertEqual(runtime_db.get_cmd_status(5452449426, 10)["status"],
+                         runtime_db.CMD_FAILED)
+        self.assertEqual(runtime_db.get_cmd_status(5452449426, 11)["status"],
+                         runtime_db.CMD_SUCCESS)
+
+    def test_retry_stranded_heals_pending(self):
+        runtime_db.record_cmd(1, 99, "/stats", now=time.time() - 3600)
+        state.client = object()
+        with mock.patch.object(
+                cmdq, "execute_ledger_row",
+                new=mock.AsyncMock(return_value=runtime_db.CMD_SUCCESS)) as m:
+            n = asyncio.run(cmdq.retry_stranded())
+        self.assertEqual(n, 1)
+        m.assert_awaited_once()
+        self.assertEqual(m.call_args.args[0]["msg_id"], 99)
+
+
 if __name__ == "__main__":
     unittest.main()

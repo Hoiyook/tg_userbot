@@ -376,6 +376,19 @@ def _migrate_v25():
     _write(do, "v25 cmd_ledger.reply_text")
 
 
+def _migrate_v26():
+    """v26：cmd_ledger 补 msg_date 列（跨客户端去重锚点）。
+
+    2026-11-30 实测：同一个 bot 对话，bot 客户端与主客户端看到的消息
+    id 是两套编号（同一条指令 live 记 103991、回放记 200971），
+    UNIQUE(chat_id,msg_id) 挡不住重复。消息日期两边一致，用它做去重
+    锚点。幂等：列存在即跳过。"""
+    def do(conn):
+        if "msg_date" not in _table_columns(conn, "cmd_ledger"):
+            _execute(conn, "ALTER TABLE cmd_ledger ADD COLUMN msg_date REAL")
+    _write(do, "v26 cmd_ledger.msg_date")
+
+
 def _migrate_v3():
     def do(conn):
         if "chain" not in _table_columns(conn, "listener_checkpoints"):
@@ -546,6 +559,11 @@ def migrate() -> int:
         # 建表清单已带全量列，跳过即可）。
         _migrate_v25()
         logger.info("🗄 Runtime DB 迁移：v25（cmd_ledger + reply_text 指令审计）")
+    if version < 26:
+        # v25 → v26：cmd_ledger + msg_date（跨客户端去重锚点：bot 客户端
+        # 与主客户端 message id 编号不同，按消息日期合并）。
+        _migrate_v26()
+        logger.info("🗄 Runtime DB 迁移：v26（cmd_ledger + msg_date 跨客户端去重）")
     if version != target:
         set_schema_meta("schema_version", target)
         logger.info(f"🗄 Runtime DB schema 版本：{version or '（无）'} → {target}")
@@ -3912,21 +3930,39 @@ def _row_to_cmd_ledger(row):
         "executed_at": row["executed_at"],
         "reply_text": (row["reply_text"] if "reply_text" in row.keys()
                        else "") or "",
+        "msg_date": (row["msg_date"] if "msg_date" in row.keys() else None),
     }
 
 
-def record_cmd(chat_id, msg_id, cmd_text, now=None):
-    """指令入账（UNIQUE(chat_id,msg_id) 判重：恰好执行一次的锚点）。
-    已存在返回 False。"""
+def record_cmd(chat_id, msg_id, cmd_text, now=None, msg_date=None):
+    """指令入账（幂等：同聊天同消息 id，或跨客户端同消息日期）。
+
+    去重两道闸：
+      1. UNIQUE(chat_id, msg_id) —— 同一客户端视角的恰好一次；
+      2. msg_date（消息发出时刻）±2s + 同文本 —— bot 客户端与主客户端
+         对同一对话的 message id 是两套编号（2026-11-30 实测），只能按
+         消息本身合并。已存在返回 False（回放据此不重复执行）。"""
     now = _now(now)
+    key = _cmd_chat_key(chat_id)
+    text = str(cmd_text)[:2000]
+    try:
+        md = None if msg_date is None else float(msg_date)
+    except (TypeError, ValueError):
+        md = None
 
     def do(conn):
+        if md is not None:
+            twin = _execute(
+                conn, "SELECT 1 FROM cmd_ledger WHERE chat_id=? AND cmd_text=? "
+                "AND msg_date IS NOT NULL AND ABS(msg_date-?)<=2 LIMIT 1",
+                (key, text, md)).fetchone()
+            if twin is not None:
+                return False
         cur = _execute(
             conn, "INSERT OR IGNORE INTO cmd_ledger "
-            "(chat_id, msg_id, cmd_text, status, received_at) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (_cmd_chat_key(chat_id), int(msg_id), str(cmd_text)[:2000],
-             CMD_PENDING, now))
+            "(chat_id, msg_id, cmd_text, status, received_at, msg_date) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (key, int(msg_id), text, CMD_PENDING, now, md))
         return bool(cur.rowcount)
 
     return _write(do, "指令入账")

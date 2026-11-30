@@ -374,7 +374,8 @@ async def handle_command(event, cmd_text):
         # 终态落账（失败也落——REPLY 已发出；error 面由异常分支补记）
         try:
             msg = getattr(event, "message", None)
-            chat_id = getattr(event, "chat_id", None)
+            # 与 record_live 同键：bot 对话跨客户端归一到 BOT_ID
+            chat_id = cmdq.ledger_chat(event)
             if msg is not None and chat_id is not None:
                 from .runtime_db import finish_cmd, get_cmd_status
                 if get_cmd_status(chat_id, msg.id) is not None:

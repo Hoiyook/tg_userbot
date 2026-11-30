@@ -536,5 +536,6 @@ _SCHEMA = (
     )
     """,
     # v25：cmd_ledger 的 reply_text 列由 __init__ 迁移块带检查补列
+    # v26：cmd_ledger 的 msg_date 列（跨客户端去重）同理由迁移块补
     # （ALTER 不幂等，不进本清单）。
 )

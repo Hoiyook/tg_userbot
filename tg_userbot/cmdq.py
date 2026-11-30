@@ -108,6 +108,21 @@ def msg_age_seconds(m):
         return None
 
 
+def msg_date_ts(m):
+    """消息发出时刻（epoch 秒）。跨客户端一致（message id 不一致），
+    台账按它做去重锚点（2026-11-30）。"""
+    d = getattr(m, "date", None)
+    if d is None:
+        return None
+    try:
+        from datetime import timezone
+        if d.tzinfo is None:
+            d = d.replace(tzinfo=timezone.utc)
+        return d.timestamp()
+    except Exception:
+        return None
+
+
 def is_app_relay_text(text):
     """🛰 app 中转消息（套壳 app 分享直达）：「🛰 <request_id> <原文>」。"""
     return str(text or "").strip().startswith(APP_RELAY_MARKER)
@@ -188,7 +203,10 @@ async def execute_ledger_row(row, stale_days=None, confirmed=False,
             result = {"ok": False, "routed": None}
         else:
             res = await _routing.execute(decision, surface="app")
-            result = {"ok": bool(res.ok), "routed": res.kind}
+            # RouteResult 没有 .ok 字段（2026-11-30 实测 AttributeError）：
+            # 该异常会中断整批回放，后续截图里的 PENDING 遗孤就是这么来的。
+            result = {"ok": bool(getattr(res, "handled", True)),
+                      "routed": getattr(res, "kind", None)}
         runtime_db.finish_cmd(chat_id, msg_id, runtime_db.CMD_SUCCESS)
         await _mark(chat_id, msg_id, "✅" if result.get("ok") else "❌")
         logger.info(f"📥 回放受理 🛰 中转：{payload[:48]} → "
@@ -249,6 +267,11 @@ async def execute_ledger_row(row, stale_days=None, confirmed=False,
 async def replay_chat(chat_id, execute=True):
     """扫一个入口聊天：水位线后的消息逐条推进；指令入账并（可选）执行。
     返回 {scanned, found, executed, failed, stale}。"""
+    # "me" 与 MY_ID 是同一个收藏夹：归一到数字键，共用同一条水位线
+    # （否则 replay_all 会扫两遍、同一指令入两行——2026-11-30 修）
+    if str(chat_id).strip().lower() == "me" and state.MY_ID:
+        chat_id = int(state.MY_ID)
+
     def _is_bot_chat(cid):
         try:
             return int(cid) == int(state.MY_ID or 0)
@@ -283,7 +306,8 @@ async def replay_chat(chat_id, execute=True):
         is_relay = is_app_relay_text(text)
         if is_command_text(text) or is_relay:
             res["found"] += 1
-            if runtime_db.record_cmd(chat_id, m.id, text):
+            if runtime_db.record_cmd(chat_id, m.id, text,
+                                     msg_date=msg_date_ts(m)):
                 pending_rows.append((chat_id, m.id, msg_age_seconds(m)))
                 await _mark(chat_id, m.id, _QUEUED_MARK)
         # 水位线对每条消息推进（指令与否；成功失败无关——不卡队列）
@@ -292,18 +316,33 @@ async def replay_chat(chat_id, execute=True):
         return res
     parked = []
     for chat_id_, msg_id_, age_ in pending_rows:
-        row = runtime_db.get_cmd_status(chat_id_, msg_id_)
-        if row and row["status"] == runtime_db.CMD_PENDING:
-            st = await execute_ledger_row(row, msg_age=age_)
-            if st == runtime_db.CMD_SUCCESS:
-                res["executed"] += 1
-            elif st == runtime_db.CMD_FAILED:
-                res["failed"] += 1
-            elif st == runtime_db.CMD_STALE:
-                res["stale"] += 1
-            elif st == runtime_db.CMD_CONFIRM:
-                res["parked"] += 1
-                parked.append(row)
+        try:
+            row = runtime_db.get_cmd_status(chat_id_, msg_id_)
+            if row and row["status"] == runtime_db.CMD_PENDING:
+                st = await execute_ledger_row(row, msg_age=age_)
+                if st == runtime_db.CMD_SUCCESS:
+                    res["executed"] += 1
+                elif st == runtime_db.CMD_FAILED:
+                    res["failed"] += 1
+                elif st == runtime_db.CMD_STALE:
+                    res["stale"] += 1
+                elif st == runtime_db.CMD_CONFIRM:
+                    res["parked"] += 1
+                    parked.append(row)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            # 单条炸掉不能连累同批后续（2026-11-30：🛰 回放 AttributeError
+            # 让后面 3 条命令永远停在 PENDING）。落 FAILED 并继续。
+            logger.exception(f"📥 回放单条异常（继续后续）："
+                             f"{chat_id_}/{msg_id_}：{e}")
+            try:
+                runtime_db.finish_cmd(
+                    chat_id_, msg_id_, runtime_db.CMD_FAILED,
+                    error=f"{type(e).__name__}: {e}")
+            except Exception:
+                pass
+            res["failed"] += 1
     # 拦截必须可见（2026-11-27 owner：今早 4 条 /paw_plan 被静默拦成 ⏸，
     # "没跑也找不到"）。一次性列出本轮被拦命令与放行方式。
     if parked:
@@ -317,6 +356,34 @@ async def replay_chat(chat_id, execute=True):
         except Exception as e:
             logger.warning(f"📥 拦截通知发送失败（不影响回放）：{e}")
     return res
+
+
+async def retry_stranded(min_age=120.0, limit=30):
+    """兜底：水位线已越过、但从未执行的 PENDING 行。
+
+    来源：回放扫描中途异常（2026-11-30 RouteResult 崩溃）、进程重启把
+    RUNNING 归位。这些行水位线不会再扫到，不补执行就永远停在"未处理"。
+    补执行仍走 execute_ledger_row：无消息年龄 → 写指令按陈旧拦截进
+    CONFIRM，安全性不变。"""
+    if state.client is None:
+        return 0
+    rows = runtime_db.list_cmd_ledger(status=runtime_db.CMD_PENDING,
+                                      limit=200)
+    now = time.time()
+    n = 0
+    for r in rows:          # 新账先补（旧账多半已过 7 天，随缘转 STALE）
+        if now - float(r["received_at"] or 0) < min_age:
+            continue
+        try:
+            await execute_ledger_row(r)
+            n += 1
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning(f"📥 补执行失败（{r['cmd_text'][:40]}）：{e}")
+        if n >= limit:
+            break
+    return n
 
 
 async def replay_all(execute=True):
@@ -356,8 +423,13 @@ async def replay_loop():
                 f"（每 {_REPLAY_LOOP_SECONDS:.0f}s 扫入口水位线）")
     try:
         while True:
-            await asyncio.sleep(_REPLAY_LOOP_SECONDS)
             try:
+                # 先补水位线已越过、却从未执行的 PENDING 遗孤（重启/异常
+                # 遗留）；启动后第一轮立刻跑，不额外等 5 分钟。
+                healed = await retry_stranded()
+                if healed:
+                    logger.info(f"📥 补执行遗孤 {healed} 条"
+                                f"（水位线已越过的 PENDING）")
                 total, _f = await replay_all()
                 if total["found"]:
                     logger.info(f"📥 周期回放：{total}")
@@ -367,6 +439,7 @@ async def replay_loop():
                 raise
             except Exception as e:
                 logger.warning(f"📥 周期回放异常（下轮再试）：{e}")
+            await asyncio.sleep(_REPLAY_LOOP_SECONDS)
     except asyncio.CancelledError:
         logger.info("📥 指令回放循环停止")
         raise
@@ -422,20 +495,41 @@ def audit_reply_wrap(event, cmd_text):
     if head not in set(runtime_db.cmd_audit_rules()):
         return event
     msg = getattr(event, "message", None)
-    chat_id = getattr(event, "chat_id", None)
+    chat_id = ledger_chat(event)
     if msg is None or chat_id is None:
         return event
     return _AuditReplyProxy(event, chat_id, msg.id)
+
+
+def ledger_chat(event):
+    """台账聊天键（跨客户端一致，2026-11-30 修重复行）。
+
+    bot 对话有两个视角：bot 客户端收到 owner 私聊时 chat_id=MY_ID，主客户端
+    回放同一对话时 chat_id=BOT_ID。不归一 → 同一条指令入两行（实时一行
+    SUCCESS、回放一行 PENDING/CONFIRM），面板上看起来既重复又状态对不上。
+    实时走 bot 客户端的一律记到 BOT_ID（与回放同键），UNIQUE(chat_id,msg_id)
+    才能跨客户端去重。收藏夹（主客户端 chat_id=MY_ID）不受影响。"""
+    chat_id = getattr(event, "chat_id", None)
+    cli = getattr(event, "client", None)
+    if (chat_id is not None and cli is not None
+            and cli is getattr(state, "bot_client", None)
+            and getattr(state, "BOT_ID", None)):
+        try:
+            return int(state.BOT_ID)
+        except (TypeError, ValueError):
+            return chat_id
+    return chat_id
 
 
 async def record_live(event, cmd_text):
     """在线执行的指令也入账（幂等）：在线处理过的，回放不会重执行。"""
     try:
         msg = getattr(event, "message", None)
-        chat_id = getattr(event, "chat_id", None)
+        chat_id = ledger_chat(event)
         if msg is None or chat_id is None:
             return
-        if runtime_db.record_cmd(chat_id, msg.id, cmd_text):
+        if runtime_db.record_cmd(chat_id, msg.id, cmd_text,
+                                 msg_date=msg_date_ts(msg)):
             runtime_db.finish_cmd(chat_id, msg.id, runtime_db.CMD_RUNNING)
             # 终态由 commands 层返回后由 wrapper 落；此处先占位 RUNNING，
             # 崩溃遗留的 RUNNING 由 recover 归位为 PENDING 重执行（恰好一次

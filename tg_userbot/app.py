@@ -12,6 +12,7 @@ new_message_handler 是唯一的用户事件入口：classify_message_chat 判�
 import asyncio
 import os
 import signal
+import threading
 import time
 
 from telethon import TelegramClient, events
@@ -1640,14 +1641,21 @@ async def main():
     # 启动清理：此时尚无任何下载，安全地删除历史遗留的 .download 半成品
     # 临时文件（正常中断会由队列重启恢复，这里只清异常退出或文件名变更
     # 产生的孤儿文件，避免它们长期占用磁盘）。
-    try:
-        _cleaned = cleanup.clean_temp_files()
-        if _cleaned:
-            logger.warning(
-                f"🧹 启动清理：删除 {_cleaned} 个遗留 .download 临时文件"
-            )
-    except Exception as e:
-        logger.warning(f"启动清理 .download 临时文件失败：{e}")
+    # 后台线程跑：全量 os.walk 在慢卷/网盘挂载上可能耗数分钟，曾把登录
+    # 硬生生卡在启动清理后面（2026-11-30 实测一次 5 分钟+）。只清 7 天
+    # 前的孤儿，与登录无依赖，不该挡住主流程。
+    def _bg_temp_cleanup():
+        try:
+            _cleaned = cleanup.clean_temp_files()
+            if _cleaned:
+                logger.warning(
+                    f"🧹 启动清理：删除 {_cleaned} 个遗留 .download 临时文件"
+                )
+        except Exception as e:
+            logger.warning(f"启动清理 .download 临时文件失败：{e}")
+
+    threading.Thread(target=_bg_temp_cleanup, name="startup-cleanup",
+                     daemon=True).start()
 
     # 必须在事件循环内创建（见 CLAUDE.md「事件循环规则」一节）
     state.client = create_client()
