@@ -1009,14 +1009,30 @@ async function loadPD() {
     el.innerHTML = names.map(tag => {
       const j = jobs[tag];
       const st = j.alive ? "🟢 运行中" : "⚪ 已结束";
+      const cancel = j.alive
+        ? '<button class="mini" style="color:var(--red);border-color:var(--red)" '
+          + 'onclick="pdCancel(\'' + esc(tag) + '\', \'' +
+          esc(String(j.link || "").replace(/'/g, "")) + '\')">✕ 取消</button>'
+        : "";
       return '<div class="qrow"><div class="info"><div class="nm">' + st + ' ' + esc(tag) +
         '</div><div class="dt">' + esc(j.dest || "") + ' · 启动 ' + esc(j.started || "?") + '</div>' +
-        pdProgressHtml(j.progress) + '</div></div>';
+        pdProgressHtml(j.progress) + '</div>' + cancel + '</div>';
     }).join("");
   } catch (e) { el.innerHTML = '<div class="note">❌ ' + esc(String(e)) + '</div>'; }
 }
 // 直链任务进度条（2026-11-29）：文件数 + 字节数双口径，.ok=SHA256 校验
 // 通过才算完成；当前文件名展示到哪一步
+async function pdCancel(tag, link) {
+  if (!confirm("取消 " + tag + "？已下载的部分保留，云端中转会清掉。")) return;
+  try {
+    const d = await api("/api/action/pd_cancel", {method:"POST",
+      body: JSON.stringify({link: "https://pixeldrain.com/l/" + tag})});
+    showResult(!!d.ok, d.ok ? "已取消：" + tag + "（巡检不会复活它）"
+                            : (d.error || "失败"));
+    loadPD();
+  } catch (e) { showResult(false, String(e)); }
+}
+
 function pdProgressHtml(p) {
   if (!p) return "";
   const gb = n => (n / 1e9).toFixed(1);

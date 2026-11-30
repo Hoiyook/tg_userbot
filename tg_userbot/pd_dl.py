@@ -248,6 +248,20 @@ def _local_progress(tag):
         'active': alive,
     }
 
+def api_cancel(link):
+    """取消运行中的直链任务：daemon 侧标 done + 杀进程树（巡检不再
+    复活），再清云端中转。三步结果都带回来给面板。"""
+    out = {'link': link}
+    try:
+        d = _daemon_api('POST', '/cancel', {'link': link})
+        out['cancel'] = d
+        out['ok'] = bool(d.get('ok'))
+    except OSError as e:
+        return {'ok': False, 'error': f'pd_daemon 不可达: {e}', **out}
+    out['clean'] = _daemon_api('POST', '/clean', {'link': link})
+    return out
+
+
 def api_clean(link):
     try:
         d = _daemon_api('POST', '/clean', {'link': link})

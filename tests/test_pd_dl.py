@@ -205,3 +205,34 @@ class LocalProgressTest(unittest.TestCase):
         p = d["jobs"]["pd-TEST"]["progress"]
         self.assertEqual(p["total_files"], 3, "api_jobs 必须带上本地进度")
         self.assertEqual(p["dest"], self.dest)
+
+
+class CancelTest(unittest.TestCase):
+    """取消 = 标 done（巡检不再复活）+ 杀进程 + 清中转（2026-11-30）。
+    此前只杀进程不标 done，巡检 5 分钟内把它当"意外退出"复活。"""
+
+    def test_cancel_calls_daemon_then_clean(self):
+        calls = []
+
+        def fake_daemon(method, path, body=None, timeout=8):
+            calls.append((method, path))
+            if path == "/cancel":
+                return {"ok": True, "cancelled": "pd-TEST"}
+            if path == "/clean":
+                return {"ok": True, "cleaned": "pd-TEST"}
+            return {}
+
+        with mock.patch.object(pd_dl, "_daemon_api",
+                               side_effect=fake_daemon):
+            d = pd_dl.api_cancel("https://pixeldrain.com/l/TEST")
+        self.assertTrue(d["ok"])
+        self.assertEqual(d["cancel"]["cancelled"], "pd-TEST")
+        self.assertIn("/clean", [c[1] for c in calls],
+                      "取消后必须跟一次中转清理")
+
+    def test_daemon_down_reports(self):
+        with mock.patch.object(pd_dl, "_daemon_api",
+                               side_effect=OSError("refused")):
+            d = pd_dl.api_cancel("https://pixeldrain.com/l/TEST")
+        self.assertFalse(d["ok"])
+        self.assertIn("不可达", d["error"])

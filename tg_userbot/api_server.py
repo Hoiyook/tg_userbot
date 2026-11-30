@@ -91,6 +91,7 @@ ACTION_WHITELIST = {
     "chrome_stop": "停止 Chrome Agent（Chrome 保持运行）",
     "chrome_cancel": "取消一个 Chrome 任务（body: {\"id\": 序号或task_id}）",
     "pd_notify": "pd_daemon 巡检告警转发（body: {\"text\": …}）",
+    "pd_cancel": "取消直链任务（body: {\"link\": …}）——标 done+杀进程+清中转",
     "pd_extract_on": "pixeldrain 自动解压开（下载完自动解压压缩包）",
     "pd_extract_off": "pixeldrain 自动解压关（默认，压缩包原样保留）",
     # Pawchive / B站
@@ -1335,6 +1336,13 @@ async def handle_action(request):
             await _notify.notify_user("🔌 " + msg)
             return _json({"ok": True, "routed": name, "message": msg})
 
+        if name == "pd_cancel":
+            from . import pd_dl
+            link = str(body.get("link") or "").strip()
+            if not link:
+                return _json({"ok": False, "error": "缺少 link"}, 400)
+            d = pd_dl.api_cancel(link)
+            return _json(d, 200 if d.get("ok") else 500)
         if name == "pd_notify":
             # pd_daemon 完整性巡检的告警转发（本机 daemon 专属：续传/完成
             # 提醒走统一通知出口）。文本长度收口，防 daemon 侧异常刷屏。
