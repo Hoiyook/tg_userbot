@@ -1691,6 +1691,10 @@ EXTRACT_RECOVER_SECONDS = 600       # 运行期过期租约回收扫描周期
 # 站点明示每日下载限额：串行 + 节流。zip 落 115 云下载目录进 /115x 解压管线。
 WNACG_BASE = "https://www.wnacg.com"
 WNACG_REMOTE_DIR = "/Volumes/V1/wnacg"   # /wnacg <链接> [作者] → wnacg[/<作者>]/（2026-11-23 owner：改本地 V1）
+# /pd <链接> 一级/二级 的相对目录根（2026-12-01）。绝对路径参数原样透传；
+# 不带目录时 pd.sh 仍落 <根>/<标题净化>/。与 ~/pd.sh 的内置默认（第 ~124
+# 行）是同一根，两处改一处必须同步改另一处。
+PD_DOWNLOAD_ROOT = "/Volumes/V1/pixeldrain"
 WNACG_THROTTLE_SECONDS = 10.0          # 相邻两次下载间隔（尊重每日限额）
 WNACG_FETCH_TIMEOUT_SECONDS = 25       # HTML 解析超时
 # 重试额度统一说明（2026-10-29）：有限档一律 5 次

@@ -131,7 +131,7 @@ ALL = (
     Command("paw_search", "Pawchive", "/paw_search 词；/paw_post URL|ID（可刷新补差）", "Pawchive 搜作者：/paw_search 关键词", True),
     Command("paw_since", "Pawchive", "/paw_since 日期|off —— 默认时间下限", "Pawchive 扫描时间下限：/paw_since 日期|off", True),
     Command("paw_status", "其它", "/paw_status", None, True),
-    Command("pd", "Gumroad", "/pd <链接> [目录] —— 中转下载（列表/单文件均可，重跑即续传）", "pixeldrain 下载：/pd <链接> [目录]；裸命令看任务", True),
+    Command("pd", "Gumroad", "/pd <链接> [一级/二级目录|绝对目录] —— 中转下载（相对目录落 pixeldrain 根下，重跑即续传）", "pixeldrain 下载：/pd <链接> [目录]；裸命令看任务", True),
     Command("pdclean", "Gumroad", "/pdclean <链接> —— 清理云端中转（本地确认完好后再清）", "pixeldrain 清理云端中转：/pdclean <链接>", True),
     Command("pdjobs", "Gumroad", "/pdst [tag] —— 各任务进度；/pdjobs —— 任务列表", None, True),
     Command("pdst", "Gumroad", "/pdst [tag] —— 各任务进度", "pixeldrain 进度：/pdst [tag]；裸命令看全部", True),

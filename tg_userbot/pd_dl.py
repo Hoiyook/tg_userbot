@@ -91,6 +91,27 @@ def status_text(tag=None):
     except OSError:
         return _START_HINT
 
+def _resolve_dest(raw):
+    """目标目录解析（2026-12-01 owner：/pd 链接 一级/二级）。
+
+    绝对路径（/ 开头）原样透传（历史行为不变）；相对路径拼到
+    PD_DOWNLOAD_ROOT（= pd.sh 无目录时的根 /Volumes/V1/pixeldrain，
+    两处默认必须一致——pd.sh:124）。段级清洗：拒绝「..」防逃出根，
+    合并空段/多余斜杠。返回 (resolved, None) 或 (None, 错误信息)。"""
+    from . import config
+    d = str(raw or "").strip()
+    if not d:
+        return None, None
+    if d.startswith("/"):
+        return d.rstrip("/") or "/", None
+    segs = [s for s in d.split("/") if s.strip()]
+    if not segs:
+        return None, None
+    if any(s in ("..", ".") for s in segs):
+        return None, "目录参数不能包含 .. 或 .（防越出下载根）"
+    return "/".join([config.PD_DOWNLOAD_ROOT.rstrip("/")] + segs), None
+
+
 async def command_reply(cmd_text):
     """/pd /pdst /pdclean 统一入口。"""
     parts = str(cmd_text or '').strip().split(maxsplit=1)
@@ -105,13 +126,19 @@ async def command_reply(cmd_text):
             dest = sub[1].strip() if len(sub) > 1 else ''
             body = {'link': link}
             if dest:
-                body['dest'] = dest
+                resolved, err = _resolve_dest(dest)
+                if err:
+                    return f"❌ {err}"
+                if resolved:
+                    body['dest'] = resolved
             d = _daemon_api('POST', '/start', body)
             if d.get('status') == 'already_running':
                 return (f"⏳ 该任务已在下载中（{d.get('tag')}）。\n"
                         f"目录: {d.get('dest', '?')}\n查进度: /pdst {d.get('tag')}")
             return (f"🚀 已开始下载（{d.get('tag')}）\n"
-                    f"完成标记: 目录内 .ok 文件\n查进度: /pdst {d.get('tag')}")
+                    + (f"目录: {body['dest']}\n" if 'dest' in body else "")
+                    + "完成标记: 目录内 .ok 文件\n查进度: /pdst "
+                    + str(d.get('tag')))
         if cmd == '/pdst':
             return status_text(arg.strip() or None)
         if cmd == '/pdjobs':
@@ -176,7 +203,10 @@ async def completion_watch_loop(interval=120.0):
 # ============================================================
 def api_start(link, dest=None):
     try:
-        d = _daemon_api('POST', '/start', {'link': link, 'dest': dest},
+        resolved, err = _resolve_dest(dest)
+        if err:
+            return {'ok': False, 'error': err}
+        d = _daemon_api('POST', '/start', {'link': link, 'dest': resolved},
                         timeout=15)
         d['ok'] = True
         return d

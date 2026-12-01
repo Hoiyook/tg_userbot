@@ -18,7 +18,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from tg_userbot import pd_dl
+from tg_userbot import config, pd_dl
 
 
 class IsPdCommandTest(unittest.TestCase):
@@ -66,6 +66,46 @@ class CommandReplyTest(unittest.IsolatedAsyncioTestCase):
             await pd_dl.command_reply('/pd https://pixeldrain.com/l/abc /tmp/dest')
         body = m.call_args[0][2]
         self.assertEqual(body['dest'], '/tmp/dest')
+
+    async def test_start_relative_dest_joins_root(self):
+        """/pd 链接 一级/二级（2026-12-01 owner）：相对目录拼到下载根下，
+        绝对路径维持透传；回复里回显真实落盘目录。"""
+        with mock.patch.object(pd_dl, '_daemon_api',
+                               return_value={'status': 'started',
+                                             'tag': 'pd-abc'}) as m:
+            out = await pd_dl.command_reply(
+                '/pd https://pixeldrain.com/l/abc 电影/2024')
+        body = m.call_args[0][2]
+        self.assertEqual(body['dest'],
+                         config.PD_DOWNLOAD_ROOT + '/电影/2024')
+        self.assertIn('目录: ' + config.PD_DOWNLOAD_ROOT + '/电影/2024', out)
+        # 绝对路径原样（历史行为）
+        with mock.patch.object(pd_dl, '_daemon_api',
+                               return_value={'status': 'started',
+                                             'tag': 'pd-abc'}) as m2:
+            await pd_dl.command_reply(
+                '/pd https://pixeldrain.com/l/abc /Volumes/V1/别处')
+        self.assertEqual(m2.call_args[0][2]['dest'], '/Volumes/V1/别处')
+
+    async def test_start_dest_traversal_rejected(self):
+        with mock.patch.object(pd_dl, '_daemon_api') as m:
+            out = await pd_dl.command_reply(
+                '/pd https://pixeldrain.com/l/abc ../逃出去')
+        m.assert_not_called()
+        self.assertIn('..', out)
+        self.assertIn('越出下载根', out)
+
+    async def test_api_start_resolves_relative_dest(self):
+        with mock.patch.object(pd_dl, '_daemon_api',
+                               return_value={'status': 'started'}) as m:
+            pd_dl.api_start('https://pixeldrain.com/l/abc', 'a/b')
+        self.assertEqual(m.call_args[0][2]['dest'],
+                         config.PD_DOWNLOAD_ROOT + '/a/b')
+        with mock.patch.object(pd_dl, '_daemon_api') as m2:
+            d = pd_dl.api_start('https://pixeldrain.com/l/abc', '../x')
+        self.assertFalse(d['ok'])
+        self.assertIn('越出下载根', d['error'])
+        m2.assert_not_called()
 
     async def test_start_already_running(self):
         with mock.patch.object(pd_dl, '_daemon_api',

@@ -358,7 +358,7 @@
     <h2>🛰 pixeldrain 直链下载</h2>
     <div class="card">
       <div class="row">
-        <input type="text" id="pdLink" placeholder="https://pixeldrain.com/l/xxxx 或 /file/xxxx#key">
+        <input type="text" id="pdLink" placeholder="链接 [一级/二级目录]，如 https://pixeldrain.com/l/xxxx 电影/2024">
         <button onclick="pdStart()">开始</button>
         <button class="ghost" onclick="loadPD()">刷新</button>
       </div>
@@ -1048,11 +1048,16 @@ function pdProgressHtml(p) {
   return head + bar + cur;
 }
 async function pdStart() {
-  const link = document.getElementById("pdLink").value.trim();
+  const raw = document.getElementById("pdLink").value.trim();
   const fb = document.getElementById("pdfb");
-  if (!link) { setFb("pdfb", false, "先粘贴 pixeldrain 链接"); return; }
+  if (!raw) { setFb("pdfb", false, "先粘贴 pixeldrain 链接"); return; }
+  // 「链接 一级/二级」同 /pd 语法：第二段当相对目录（服务端解析到下载根下）
+  const sp = raw.indexOf(" ");
+  const link = sp < 0 ? raw : raw.slice(0, sp);
+  const dest = sp < 0 ? "" : raw.slice(sp + 1).trim();
   try {
-    const r = await api("/api/pd/start", { method: "POST", body: JSON.stringify({ link }) });
+    const r = await api("/api/pd/start", { method: "POST",
+      body: JSON.stringify(dest ? { link, dest } : { link }) });
     setFb("pdfb", !!r.ok, r.ok ? ("🚀 已开始（" + (r.tag || "") + "）") : ("❌ " + (r.error || "失败")));
     loadPD();
   } catch (e) { setFb("pdfb", false, "❌ " + e); }
