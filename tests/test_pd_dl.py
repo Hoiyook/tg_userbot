@@ -4,7 +4,7 @@ daemon 交互全部 mock（_daemon_api / urllib），绝不真发请求。覆盖
 - is_pd_command 命令识别（/pd /pdst /pdjobs /pdclean，含带参与误匹配）；
 - command_reply：start 成功 / already_running / daemon 不可达提示 /
   /pdst 单任务与全部 / /pdclean / 未知子命令 / 裸 /pd 列任务；
-- tag_of：/l/ 与 /file/ 与非法输入；
+- tag_of：/l/ /file/ /u/ 与非法输入；
 - api_* 薄封装：透传与 OSError 收口成 ok=False。
 跑法：
     .venv/bin/python -m unittest tests.test_pd_dl -v
@@ -40,6 +40,10 @@ class TagOfTest(unittest.TestCase):
                          'pd-abc')
         self.assertEqual(pd_dl.tag_of('https://pixeldrain.com/file/XyZ12'),
                          'pd-f-XyZ12')
+        self.assertEqual(pd_dl.tag_of('https://pixeldrain.com/u/GSUS7nsN'),
+                         'pd-f-GSUS7nsN')
+        self.assertEqual(pd_dl.tag_of('https://pixeldrain.com/u/xYz99/张三'),
+                         'pd-f-xYz99')
 
     def test_garbage(self):
         self.assertEqual(pd_dl.tag_of('https://example.com/x'), '')

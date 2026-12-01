@@ -9,7 +9,7 @@ daemon 不可达时一切指令都回启动提示，绝不抛异常。
   /pd <链接> [目录]   —— 启动下载（重复调用幂等，按 tag 去重）
   /pdst [tag]         —— 全部/单任务进度
   /pdclean <链接>     —— 清理云端中转 release
-tag 规则：/l/<id> → pd-<id>；/file/<id> → pd-f-<id>。
+tag 规则：/l/<id> → pd-<id>；/file/<id>、/u/<id> → pd-f-<id>。
 """
 import json
 import os
@@ -33,11 +33,16 @@ def _daemon_api(method, path, body=None, timeout=8):
         return json.loads(r.read().decode())
 
 def tag_of(link):
+    """链接 → tag，与 daemon norm_tag / pd.sh 同规则（含 /u/ 单文件）。
+    仅测试/展示用——线上 /pd 直传链接给 daemon，由 daemon norm_tag 定 tag。"""
     link = str(link or '')
     m = link.rsplit('/l/', 1)
     if len(m) == 2:
         return 'pd-' + m[1].split('?')[0].strip()
     m = link.rsplit('/file/', 1)
+    if len(m) == 2:
+        return 'pd-f-' + m[1].split('?')[0].split('/')[0].strip()
+    m = link.rsplit('/u/', 1)
     if len(m) == 2:
         return 'pd-f-' + m[1].split('?')[0].split('/')[0].strip()
     return ''
