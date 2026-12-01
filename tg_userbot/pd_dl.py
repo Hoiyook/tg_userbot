@@ -15,6 +15,7 @@ import json
 import os
 import time
 import asyncio
+import urllib.error
 import urllib.request
 
 _PD_DAEMON = 'http://127.0.0.1:8791'
@@ -22,15 +23,29 @@ _START_HINT = ('⚠️ pd_daemon 不可达。启动：cd '
                '~/Documents/Claude/tg_userbot && python3 '
                'pd_daemon.py 所在工作区 && 见工作区 pd_daemon.py')
 
+
+class DaemonError(Exception):
+    """daemon 可达但应答错误（HTTP 4xx/5xx）。与连不上的 OSError 分开——
+    2026-12-01 实测把 daemon 的 404（老进程没有 /cancel 路由）报成
+    "不可达"，误导排查方向。"""
+
+
 def _daemon_api(method, path, body=None, timeout=8):
-    """调 daemon。连不上/非 2xx 都抛 OSError——调用方自行收口。"""
+    """调 daemon。连不上抛 OSError；应答了但非 2xx 抛 DaemonError。"""
     url = _PD_DAEMON + path
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(url, data=data, method=method)
     if data is not None:
         req.add_header('Content-Type', 'application/json')
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.loads(r.read().decode())
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:
+        try:
+            detail = e.read().decode()[:120]
+        except Exception:
+            detail = ''
+        raise DaemonError(f"daemon 返回 HTTP {e.code}：{detail}") from e
 
 def tag_of(link):
     """链接 → tag，与 daemon norm_tag / pd.sh 同规则（含 /u/ 单文件）。
@@ -261,9 +276,14 @@ def api_cancel(link):
         d = _daemon_api('POST', '/cancel', {'link': link})
         out['cancel'] = d
         out['ok'] = bool(d.get('ok'))
+    except DaemonError as e:
+        return {'ok': False, 'error': f'daemon 拒绝取消：{e}', **out}
     except OSError as e:
         return {'ok': False, 'error': f'pd_daemon 不可达: {e}', **out}
-    out['clean'] = _daemon_api('POST', '/clean', {'link': link})
+    try:
+        out['clean'] = _daemon_api('POST', '/clean', {'link': link})
+    except (OSError, DaemonError) as e:
+        out['clean'] = {'ok': False, 'error': str(e)}   # 已取消，清理失败不掩盖
     return out
 
 

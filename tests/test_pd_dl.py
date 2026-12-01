@@ -240,3 +240,23 @@ class CancelTest(unittest.TestCase):
             d = pd_dl.api_cancel("https://pixeldrain.com/l/TEST")
         self.assertFalse(d["ok"])
         self.assertIn("不可达", d["error"])
+
+    def test_daemon_http_error_not_reported_as_unreachable(self):
+        """daemon 可达但拒绝（HTTP 4xx，如老进程没有 /cancel 路由）
+        必须报"拒绝"而不是"不可达"——2026-12-01 owner 点 ✕ 被这条
+        误导。且 clean 失败不得掩盖"已取消成功"。"""
+        with mock.patch.object(pd_dl, "_daemon_api", side_effect=[
+                pd_dl.DaemonError("daemon 返回 HTTP 404：unknown"),
+                {"ok": True, "cleaned": "pd-TEST"}]):
+            d = pd_dl.api_cancel("https://pixeldrain.com/l/TEST")
+        self.assertFalse(d["ok"])
+        self.assertIn("拒绝", d["error"])
+        self.assertNotIn("不可达", d["error"])
+
+    def test_clean_failure_does_not_mask_cancel_ok(self):
+        with mock.patch.object(pd_dl, "_daemon_api", side_effect=[
+                {"ok": True, "cancelled": "pd-TEST"},
+                OSError("daemon 中途死了")]):
+            d = pd_dl.api_cancel("https://pixeldrain.com/l/TEST")
+        self.assertTrue(d["ok"], "取消成功就是成功")
+        self.assertFalse(d["clean"]["ok"])
