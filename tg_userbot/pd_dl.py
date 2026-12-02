@@ -280,7 +280,13 @@ def _local_progress(tag):
     done_bytes = 0
     current = None
     for name, sz in rows:
-        if os.path.isfile(os.path.join(dest, name + '.ok')):
+        # 完成判定：.ok 标记 **或** 成品文件存在且尺寸一致（2026-12-02：
+        # 任务完成时 pd.sh 会清掉 .ok（"目录干净=完成"），只认标记会把
+        # 刚完成的任务显示成 0/86）
+        fp = os.path.join(dest, name)
+        okp = os.path.isfile(fp + '.ok')
+        donep = okp or (os.path.isfile(fp) and os.path.getsize(fp) == sz)
+        if donep:
             done_files += 1
             done_bytes += sz
         elif current is None:
