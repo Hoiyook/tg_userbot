@@ -1774,7 +1774,10 @@ async def main():
                 f"{_login_delay}s 后整体重来——节点恢复后系统自动上线"
             )
             await asyncio.sleep(_login_delay)
-            _login_delay = min(_login_delay * 2, 300)
+            # 上限 90s（原 300）：晚高峰机场掐 MTProto 是间歇性的，
+            # 重试间隔短一点才能在它松手的第一个窗口抓住上线
+            # （2026-12-02 实测：14:37 能登录、17:00 十一个节点全失败）
+            _login_delay = min(_login_delay * 2, 90)
 
     me = await state.client.get_me()
     state.MY_ID = me.id
