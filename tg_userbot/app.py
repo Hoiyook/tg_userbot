@@ -158,6 +158,18 @@ def create_bot_client() -> TelegramClient:
     )
 
 
+def _stopping():
+    """是不是真的在停服（SIGTERM/SIGINT 已置 STOP_EVENT）。
+
+    2026-12-03/04 两起事故共用同一个病根：断线时 Telethon 对 pending
+    future 调 cancel()，CancelledError 和「停服取消」同一个类型。
+    守护任务里把它当停服重抛 → 任务静默死亡再无重连（12-04 22:43 后
+    主客户端断连 3 小时无人接管）。凡「捕获 CancelledError 再决定
+    重抛还是继续」的地方，都必须用本判定区分。"""
+    ev = getattr(state, "STOP_EVENT", None)
+    return bool(ev is not None and ev.is_set())
+
+
 async def start_with_retry(cli, bot_token=None):
     """
     带超时看门狗地执行 cli.start()。
@@ -180,6 +192,21 @@ async def start_with_retry(cli, bot_token=None):
                     cli.start(), timeout=LOGIN_TIMEOUT_SECONDS
                 )
             return
+        except asyncio.CancelledError:
+            # 网络层取消（断线时 Telethon 取消 pending future）不是停服：
+            # 当本次尝试失败继续重试，否则 _main_serve 会整条死掉
+            if _stopping():
+                raise
+            last_error = TimeoutError("连接被网络层取消（断线抖动）")
+            logger.warning(
+                f"⚠️ 连接被网络层取消（非停服），尝试 {attempt}/{LOGIN_RETRIES}，继续重试")
+            if attempt < LOGIN_RETRIES:
+                try:
+                    await cli.disconnect()
+                except Exception:
+                    pass
+                await asyncio.sleep(5)
+            continue
         except Exception as e:
             last_error = e
             logger.error(
@@ -288,7 +315,12 @@ async def _keepalive_ping_loop():
                 server_state = await asyncio.wait_for(
                     _ping_caller(state.client), timeout=15)
             except asyncio.CancelledError:
-                raise
+                # 网络层取消（非停服）不得杀死心跳任务：12-04 事故里
+                # 心跳一死「僵尸隧道踢醒」就再没人执行
+                if _stopping():
+                    raise
+                logger.warning("📬 保活 ping 被网络层取消（非停服），下一轮继续")
+                continue
             except Exception:
                 ping_fail_rounds += 1
                 if ping_fail_rounds >= kick_rounds:
@@ -376,7 +408,15 @@ async def _main_serve():
                     await state.client.catch_up()
                 except Exception as e:
                     logger.warning(f"主客户端 catch_up 失败（更新可能有缺口）：{e}")
-            except (KeyboardInterrupt, asyncio.CancelledError):
+            except (KeyboardInterrupt, asyncio.CancelledError) as e:
+                # 网络层取消（非停服）不得让守护任务死亡：12-04 22:43
+                # 就是这里重抛后主客户端断连 3 小时无人重连。
+                if isinstance(e, asyncio.CancelledError) and not _stopping():
+                    logger.warning(
+                        "⚠️ 重连尝试被网络层取消（非停服），稍后继续重连")
+                    await asyncio.sleep(delay)
+                    delay = min(delay * 2, SERVE_RECONNECT_MAX_DELAY)
+                    continue
                 raise
             except Exception as e:
                 logger.error(
@@ -390,13 +430,56 @@ async def _main_serve():
         try:
             await state.client.run_until_disconnected()
             logger.warning("⚠️ 主客户端连接已断开，稍后自动重连...")
-        except (KeyboardInterrupt, asyncio.CancelledError):
-            raise
+        except (KeyboardInterrupt, asyncio.CancelledError) as e:
+            # 同前：非停服的网络层取消按「掉线」处理，继续重连循环
+            if isinstance(e, asyncio.CancelledError) and not _stopping():
+                logger.warning(
+                    "⚠️ 主客户端等待被网络层取消（非停服），继续重连")
+            else:
+                raise
         except Exception as e:
             logger.warning(
                 f"⚠️ 主客户端连接异常中断（{type(e).__name__}: {e}），"
                 f"{delay} 秒后自动重连..."
             )
+        await asyncio.sleep(delay)
+        delay = min(delay * 2, SERVE_RECONNECT_MAX_DELAY)
+
+
+async def _serve_supervisor():
+    """主客户端守护的看门狗：_main_serve 若因任何原因退出（未收口的
+    网络层取消、未预期异常），自动重启。
+
+    2026-12-04 事故：22:43 网络抖动让 _main_serve 静默死亡（无日志、
+    无 traceback——CancelledError 被当成停服吞掉），进程还活着但主
+    客户端断连 3 小时无人重连，bot 全程无响应。只修取消判定还不够，
+    这里再加一层「死了就拉起」，保证连接守护永续。用 _await_child_task
+    （与 reporter 守护同一套路）：子任务取消 ≠ 自己被取消，不靠猜。"""
+    delay = SERVE_RECONNECT_BASE_DELAY
+    while True:
+        task = asyncio.create_task(_main_serve())
+        try:
+            await _await_child_task(task)
+        except ChildCancelledError as e:
+            if _stopping():
+                raise e
+            logger.error(
+                f"🛡 主客户端守护被网络层取消（非停服），{delay}s 后重启")
+        except asyncio.CancelledError:
+            # 裸取消只会是打给本守护的（停服）：收走子任务再原样上抛
+            if not task.done():
+                task.cancel()
+                try:
+                    await asyncio.wait({task})
+                except asyncio.CancelledError:
+                    pass
+            raise
+        except Exception:
+            logger.exception(f"🛡 主客户端守护异常退出，{delay}s 后重启")
+        else:
+            if _stopping():
+                return
+            logger.error(f"🛡 主客户端守护意外结束，{delay}s 后重启")
         await asyncio.sleep(delay)
         delay = min(delay * 2, SERVE_RECONNECT_MAX_DELAY)
 
@@ -1910,7 +1993,7 @@ async def main():
     bot_keepalive_task = None
     if BOT_TOKEN and state.bot_client is not None:
         bot_keepalive_task = asyncio.create_task(_bot_keepalive())
-    main_serve_task = asyncio.create_task(_main_serve())
+    main_serve_task = asyncio.create_task(_serve_supervisor())
     keepalive_ping_task = asyncio.create_task(_keepalive_ping_loop())
     maintenance_task = asyncio.create_task(_maintenance_loop())
     retry_sweeper_task = asyncio.create_task(_retry_sweeper())
