@@ -131,6 +131,13 @@ def is_cleanup_message(message, include_persistent=False) -> bool:
         if text in CLEAN_COMMANDS:
             return True
 
+        # 程序通知收藏夹回落标记（notify.py 回落时追加零宽字符）：
+        # 带标记的一律是程序消息——前缀表是人工维护的白名单总有漏项
+        # （2026-12-02 去重通知漏表 → 通知文案变成命名标注 → 文件名污染）
+        mark = getattr(config, "ME_FALLBACK_MARK", "")
+        if mark and mark in (message.message or ""):
+            return True
+
         if is_setcleartime_command(text):
             return True
 

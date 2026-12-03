@@ -91,6 +91,39 @@ class CleanupTextMessageTest(unittest.TestCase):
         # 普通收藏内容既不是命令/链接指令也不是程序通知 → 不清理
         self.assertFalse(cleanup.is_cleanup_message(make_msg(text="今天天气不错")))
 
+    def test_dedup_intercept_notice_cleaned(self):
+        """2026-12-02 污染事故回归：此文案此前漏出前缀表，bot 掉线期回落
+        收藏夹被记成命名标注，转发相册继承后文件名嵌入整段通知。"""
+        notice = ("⏭️ 内容重复已拦截\n\n文件：26-11-07 205476 #ARONA0721 …"
+                  "\n\n与已下载的「26-11-07 204575 …」字节相同"
+                  "\n\n（/dedup off 可临时关闭去重）")
+        self.assertTrue(cleanup.is_cleanup_message(make_msg(text=notice)))
+
+    def test_tme_enqueue_notice_cleaned(self):
+        self.assertTrue(cleanup.is_cleanup_message(
+            make_msg(text="📥 t.me 帖已入队：某标题 · video")))
+
+    def test_audit_missed_prefixes_cleaned(self):
+        # 2026-12-02 全量对账补漏的六条
+        for text in ("❌ 抖音链接处理失败\n\n链接：…",
+                     "❌ Instagram链接处理失败\n\n链接：…",
+                     "❌ 文件无法下载（媒体数据不完整/已失效）\n\n",
+                     "🎵 抖音要求人机验证\n\n已在 Agent Chrome 窗口打开",
+                     "📡❌ 监听任务永久失败 #3\n",
+                     "🗜 115 解压回传完成\n\n某文件\n"):
+            with self.subTest(text=text):
+                self.assertTrue(cleanup.is_cleanup_message(make_msg(text=text)))
+
+    def test_fallback_mark_cleaned(self):
+        from tg_userbot import config
+        notice = "任意程序通知文本" + config.ME_FALLBACK_MARK
+        self.assertTrue(cleanup.is_cleanup_message(make_msg(text=notice)))
+
+    def test_user_comment_still_kept(self):
+        # 无标记、无前缀的普通用户评论 → 仍保留（命名标注槽正常工作）
+        self.assertFalse(cleanup.is_cleanup_message(
+            make_msg(text="给这个相册的备注：好看")))
+
 class CleanupFindTest(unittest.TestCase):
     """/find 命令与「🔍 查询」回复纳入自动清理白名单（2026-09-08）。"""
 

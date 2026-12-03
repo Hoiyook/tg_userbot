@@ -23,7 +23,7 @@ os.environ["TG_SAVE_FOLDER"] = _TMP
 
 from telethon.errors import RPCError  # noqa: E402
 
-from tg_userbot import notify, state  # noqa: E402
+from tg_userbot import config, notify, state  # noqa: E402
 
 
 class _FakeTG:
@@ -66,17 +66,38 @@ class NotifyUserTest(unittest.IsolatedAsyncioTestCase):
     async def test_falls_back_to_saved_messages_without_bot(self):
         state.bot_client = None
         self.assertTrue(await notify.notify_user("⏭️ 重复媒体已跳过"))
-        self.assertEqual(self.main.sent, [("me", "⏭️ 重复媒体已跳过")])
+        self.assertEqual([(t, t2.replace(config.ME_FALLBACK_MARK, ""))
+                         for t, t2 in self.main.sent],
+                         [("me", "⏭️ 重复媒体已跳过")])
 
     async def test_falls_back_when_bot_disconnected(self):
         self.bot._connected = False
         self.assertTrue(await notify.notify_user("❌ 下载失败"))
-        self.assertEqual(self.main.sent, [("me", "❌ 下载失败")])
+        self.assertEqual([(t, t2.replace(config.ME_FALLBACK_MARK, ""))
+                         for t, t2 in self.main.sent],
+                         [("me", "❌ 下载失败")])
 
     async def test_falls_back_when_bot_send_fails(self):
         self.bot.error = RPCError(request=None, message="boom")
         self.assertTrue(await notify.notify_user("📥 开始下载"))
-        self.assertEqual(self.main.sent, [("me", "📥 开始下载")])
+        target, text = self.main.sent[-1]
+        self.assertEqual((target,
+                          text.replace(config.ME_FALLBACK_MARK, "")),
+                         ("me", "📥 开始下载"))
+
+    async def test_fallback_appends_me_mark(self):
+        """收藏夹回落必须追加 ME_FALLBACK_MARK：收藏夹 handler 据此判定
+        程序消息，不再把通知文案记成命名标注（2026-12-02 污染事故兜底）。
+        bot 对话成功路径不带标记（bot 对话不消费标注槽）。"""
+        self.bot.error = RPCError(request=None, message="boom")
+        self.assertTrue(await notify.notify_user("⏭️ 内容重复已拦截"))
+        target, text = self.main.sent[-1]
+        self.assertEqual(target, "me")
+        self.assertTrue(text.startswith("⏭️ 内容重复已拦截"))
+        self.assertTrue(text.endswith(config.ME_FALLBACK_MARK))
+        self.bot.error = None
+        self.assertTrue(await notify.notify_user("bot 在线时的通知"))
+        self.assertFalse(self.bot.sent[-1][1].endswith(config.ME_FALLBACK_MARK))
 
     async def test_network_cancel_never_escapes(self):
         """网络层取消不得冒给调用方（否则会把下载任务误判成被真取消）。"""

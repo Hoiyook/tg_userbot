@@ -25,7 +25,7 @@ import json
 import time
 from . import netio
 from . import state
-from .config import NOTIFY_TIMEOUT_SECONDS
+from .config import ME_FALLBACK_MARK, NOTIFY_TIMEOUT_SECONDS
 from .log import logger
 
 
@@ -63,8 +63,13 @@ async def notify_user(text, link_preview=False, buttons=None):
     client = state.client
     if client is None:
         return _queue_failed(text)
+    # 收藏夹回落追加零宽标记（ME_FALLBACK_MARK）：标记这条是程序消息，
+    # 收藏夹 handler（is_cleanup_message）见标记即判程序消息，绝不当作
+    # 用户的转发评论记入命名标注槽（2026-12-02 文件名污染事故的兜底）
+    fallback_text = text + ME_FALLBACK_MARK
     sent = await netio.shielded(
-        lambda: client.send_message("me", text, link_preview=link_preview,
+        lambda: client.send_message("me", fallback_text,
+                                    link_preview=link_preview,
                                     buttons=buttons),
         NOTIFY_TIMEOUT_SECONDS,
         "发送通知（收藏夹）",
