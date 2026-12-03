@@ -1977,6 +1977,16 @@ async def main():
                             f"{total['failed']} 失败 / {total['stale']} 过期")
                 if total["failed"]:
                     await cmdq._notify_failed(fails, total["failed"])
+        except asyncio.CancelledError:
+            # 2026-12-03 事故：断线时 Telethon 取消 pending future，
+            # CancelledError 从 get_messages 穿出。它不是 Exception 子类，
+            # 原来的 except Exception 捕不到 → main() 退出 → 进程消失
+            # （14:25 日志无 SIGTERM 却有完整收尾）。真停服照旧上抛，
+            # 网络层取消只跳过启动回放（周期循环会补）。
+            if state.STOP_EVENT is not None and state.STOP_EVENT.is_set():
+                raise
+            logger.warning("📥 启动回放被网络层取消（非停服），跳过"
+                           "（周期回放会兜底）")
         except Exception as e:
             logger.warning(f"📥 启动回放失败（周期循环会兜底）：{e}")
         cmdq_task = asyncio.create_task(cmdq.replay_loop())

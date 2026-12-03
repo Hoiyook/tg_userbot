@@ -384,5 +384,64 @@ class CrossClientDedupeTest(_DbCase):
         self.assertEqual(m.call_args.args[0]["msg_id"], 99)
 
 
+class _StopEvent:
+    def __init__(self, set_=False):
+        self._s = set_
+
+    def is_set(self):
+        return self._s
+
+
+class NetworkCancelTest(_DbCase):
+    """2026-12-03 事故回归：断线时 Telethon 取消 pending future，CancelledError
+    从 get_messages 穿出——它不是 Exception 子类，旧代码让 main() 直接退出、
+    整个进程消失（日志无 SIGTERM 却有完整收尾）。必须以 STOP_EVENT 区分
+    「真停服」与「网络层取消」。"""
+
+    def setUp(self):
+        super().setUp()
+        self._mark = mock.patch.object(cmdq, "_mark", new=mock.AsyncMock())
+        self._mark.start()
+        self.addCleanup(self._mark.stop)
+        for name in ("client", "MY_ID", "BOT_ID", "STOP_EVENT"):
+            self.addCleanup(setattr, state, name, getattr(state, name, None))
+
+    @staticmethod
+    def _cancel_cli():
+        class _Cli:
+            async def get_messages(self, *a, **kw):
+                raise asyncio.CancelledError()
+        return _Cli()
+
+    def test_network_cancel_skipped_when_not_stopping(self):
+        state.client = self._cancel_cli()
+        state.MY_ID, state.BOT_ID = 111, 222
+        state.STOP_EVENT = _StopEvent(False)
+
+        async def run():
+            return await cmdq.replay_all()
+        total, _fails = asyncio.run(run())
+        self.assertEqual(total["scanned"], 0,
+                         "网络层取消应逐聊天跳过，不得上抛")
+
+    def test_stop_still_propagates_cancel(self):
+        state.client = self._cancel_cli()
+        state.MY_ID, state.BOT_ID = 111, 222
+        state.STOP_EVENT = _StopEvent(True)
+
+        async def run():
+            return await cmdq.replay_all()
+        with self.assertRaises(asyncio.CancelledError):
+            asyncio.run(run())
+
+    def test_stopping_helper(self):
+        state.STOP_EVENT = _StopEvent(False)
+        self.assertFalse(cmdq._stopping())
+        state.STOP_EVENT = _StopEvent(True)
+        self.assertTrue(cmdq._stopping())
+        state.STOP_EVENT = None
+        self.assertFalse(cmdq._stopping())
+
+
 if __name__ == "__main__":
     unittest.main()

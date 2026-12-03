@@ -386,6 +386,19 @@ async def retry_stranded(min_age=120.0, limit=30):
     return n
 
 
+def _stopping():
+    """是不是真的在停服（SIGTERM/SIGINT 已置 STOP_EVENT）。
+
+    2026-12-03 事故：断线时 Telethon 对 pending future 调 cancel()，
+    CancelledError 从 get_messages 里穿出来——和「停服取消」同一个异常
+    类型。启动回放当时只 except Exception（CancelledError 是 BaseException
+    的子类，捕不到），于是网络层一次取消就让 main() 退出、整个进程消失
+    （14:25 无 SIGTERM 日志却完整收尾，就是这个）。这里用 STOP_EVENT
+    区分：置位=真停服（照旧上抛），未置位=网络层取消（记日志跳过本轮）。"""
+    ev = getattr(state, "STOP_EVENT", None)
+    return bool(ev is not None and ev.is_set())
+
+
 async def replay_all(execute=True):
     """全部入口聊天回放。返回聚合结果与失败明细。"""
     chats = []
@@ -405,6 +418,14 @@ async def replay_all(execute=True):
     for chat in chats:
         try:
             r = await replay_chat(chat, execute=execute)
+        except asyncio.CancelledError:
+            if _stopping():
+                raise
+            # 网络层取消（断线时 Telethon 取消 pending future）：
+            # 跳过本轮，别让一次抖动把进程带走
+            logger.warning(f"📥 回放扫描被网络层取消（非停服），"
+                           f"本轮跳过：{chat}")
+            continue
         except Exception as e:
             logger.warning(f"📥 回放扫描失败（{chat}）：{e}")
             continue
@@ -436,7 +457,11 @@ async def replay_loop():
                     if total["failed"]:
                         await _notify_failed(_f, total["failed"])
             except asyncio.CancelledError:
-                raise
+                if _stopping():
+                    raise
+                # 网络层取消（非停服）：本轮作废，下轮再试——回放循环
+                # 不能因为一次断线抖动就永久停摆
+                logger.warning("📥 周期回放被网络层取消（非停服），下轮再试")
             except Exception as e:
                 logger.warning(f"📥 周期回放异常（下轮再试）：{e}")
             await asyncio.sleep(_REPLAY_LOOP_SECONDS)
