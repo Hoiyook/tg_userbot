@@ -13,6 +13,15 @@ from tg_userbot import app
 from tg_userbot.log import logger
 
 if __name__ == "__main__":
+    # 诊断开关（2026-12-04 加）：kill -USR1 <pid> 把当前所有线程的
+    # Python 栈打到 stderr（userbot.out）——排查「进程活着但空转/卡死」
+    # 不用重启、不用 root、不依赖 py-spy。
+    try:
+        import faulthandler
+        import signal
+        faulthandler.register(signal.SIGUSR1, all_threads=True)
+    except Exception:
+        pass
     try:
         asyncio.run(app.main())
     except KeyboardInterrupt:

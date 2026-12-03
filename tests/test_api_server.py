@@ -180,6 +180,8 @@ class StatusTest(unittest.IsolatedAsyncioTestCase):
                                fake_state["ACTIVE_DOWNLOADS"]), \
              mock.patch.object(state, "RUNTIME_DB_READY", True), \
              mock.patch.object(state, "DOWNLOAD_CONCURRENCY", 5), \
+             mock.patch("tg_userbot.runtime_db.events_since",
+                        return_value=[]), \
              mock.patch.object(api_server.stats, "rebuild_stats",
                                return_value=fake_stats):
             client = make_client()
@@ -1492,9 +1494,9 @@ class PasteHistoryTest(unittest.IsolatedAsyncioTestCase):
                                return_value=[{"task_id": "TASK1",
                                               "status": "RUNNING",
                                               "filename": "x.mp4"}]), \
-             mock.patch.object(stats, "load_events",
-                               return_value=[{"task_id": "DOUYIN1",
-                                              "ev": "RUNNING"}]), \
+             mock.patch("tg_userbot.runtime_db.latest_event_for_task",
+                        return_value={"task_id": "DOUYIN1",
+                                      "ev": "RUNNING"}), \
              mock.patch.object(runtime_db_mod, "search_manual_links",
                                return_value=[{"id": 7, "status": "PENDING",
                                               "url": "https://example.com/p1",
@@ -1813,10 +1815,9 @@ class TmePasteStatusTest(unittest.TestCase):
         queue = {"tasks": [], "retry": [{
             "id": "abc123", "origin_chat_id": -1001234,
             "origin_msg_id": 500, "final_name": "24-11-03 帖子视频.mp4"}]}
-        events = [{"task_id": "abc123", "ev": "RUNNING"}]
         with mock.patch.object(state, "QUEUE", queue), \
-             mock.patch.object(api_server.stats, "load_events",
-                               return_value=events):
+             mock.patch("tg_userbot.runtime_db.latest_event_for_task",
+                        return_value={"task_id": "abc123", "ev": "RUNNING"}):
             text, kind = api_server._paste_status(
                 {"routed": "tme", "ref": ref, "url": "https://t.me/x/500"})
         self.assertEqual(kind, "run")
@@ -1829,8 +1830,10 @@ class TmePasteStatusTest(unittest.TestCase):
         queue = {"tasks": [], "retry": []}   # 已完成出队
         events = [{"task_id": "abc", "ev": "SUCCESS", "label": "视频.mp4"}]
         with mock.patch.object(state, "QUEUE", queue), \
-             mock.patch.object(api_server.stats, "load_events",
-                               return_value=events):
+             mock.patch("tg_userbot.runtime_db.latest_event_for_task",
+                        return_value=None), \
+             mock.patch("tg_userbot.runtime_db.recent_events",
+                        return_value=events):
             text, kind = api_server._paste_status(
                 {"routed": "tme", "ref": ref, "url": "https://t.me/x/500"})
         self.assertEqual(kind, "done")
@@ -2569,3 +2572,36 @@ class ChromeQueueDetailUrlTest(unittest.IsolatedAsyncioTestCase):
         hit = [i for i in data["failed"] if "xyz1" in (i.get("url") or "")]
         self.assertEqual(len(hit), 1)
         self.assertIsNotNone(hit[0].get("when"))
+
+
+class BatchNoFullEventScanTest(unittest.TestCase):
+    """2026-12-04 CPU 事故回归：面板每 2 秒轮询的 /api/status、/api/pastes
+    曾全量装载事件流（3 万条逐条 JSON 解析），CPU 烧满把事件循环饿死。
+    这两个接口路径禁止再调用 stats.load_events。"""
+
+    def test_build_status_does_not_scan_all_events(self):
+        def boom(*a, **k):
+            raise AssertionError("build_status 不得全量装载事件流")
+
+        with mock.patch.object(api_server.stats, "load_events", side_effect=boom), \
+             mock.patch("tg_userbot.runtime_db.events_since",
+                        return_value=[]):
+            api_server.build_status()
+
+    def test_paste_status_does_not_scan_all_events(self):
+        from tg_userbot import runtime_db as _rtdb
+
+        def boom(*a, **k):
+            raise AssertionError("_paste_status 不得全量装载事件流")
+
+        pairs = '[[-1001234, 500]]'
+        queue = {"tasks": [], "retry": [{
+            "id": "abc123", "origin_chat_id": -1001234,
+            "origin_msg_id": 500, "final_name": "x.mp4"}]}
+        with mock.patch.object(api_server.stats, "load_events", side_effect=boom), \
+             mock.patch.object(state, "QUEUE", queue), \
+             mock.patch.object(_rtdb, "latest_event_for_task",
+                               return_value={"ev": "RUNNING"}):
+            text, kind = api_server._paste_status(
+                {"routed": "tme", "ref": pairs, "url": "https://t.me/x/500"})
+        self.assertEqual(kind, "run")

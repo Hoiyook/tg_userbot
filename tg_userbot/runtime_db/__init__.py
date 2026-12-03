@@ -2903,6 +2903,35 @@ def download_events_all():
     return _read(read, "装载任务事件")
 
 
+def events_since(cutoff_ts, limit=20000):
+    """ts >= cutoff 的事件（id 升序）。给 /api/status 的当日台账用——
+    2026-12-04 事故：面板每 2 秒轮询都全量装载 3 万条事件并逐条 JSON
+    解析，CPU 烧满、事件循环被饿死，TG 消息处理形同卡死。"""
+    limit = max(1, int(limit))
+
+    def read(conn):
+        rows = _execute(
+            conn, "SELECT id, ts, ev, task_id, payload FROM download_events "
+                  "WHERE ts >= ? ORDER BY id LIMIT ?",
+            (float(cutoff_ts), limit)).fetchall()
+        return [_event_row_to_rec(r) for r in rows]
+
+    return _read(read, "按时间窗装载事件")
+
+
+def latest_event_for_task(task_id):
+    """某任务的最新一条事件（无则 None）。走 (task_id, id) 索引，
+    单条查询——替代「全量装载后在内存里筛」。"""
+    def read(conn):
+        row = _execute(
+            conn, "SELECT id, ts, ev, task_id, payload FROM download_events "
+                  "WHERE task_id=? ORDER BY id DESC LIMIT 1",
+            (str(task_id),)).fetchone()
+        return _event_row_to_rec(row) if row is not None else None
+
+    return _read(read, "查任务最新事件")
+
+
 def recent_events(ev=None, limit=50):
     """按 ev 取最近 N 条事件（id 降序，新→旧；payload 反序列化）。
 

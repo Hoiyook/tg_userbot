@@ -239,10 +239,10 @@ def _paste_status(p):
                 if found:
                     break
             if found:
-                last_ev = None
-                for e in stats.load_events():
-                    if e.get("task_id") == found.get("id"):
-                        last_ev = e
+                # 有界查询（2026-12-04）：原来全量装载事件流再内存筛，
+                # 面板每 2 秒轮询一次就把 CPU 烧满
+                from . import runtime_db as _rtdb
+                last_ev = _rtdb.latest_event_for_task(found.get("id"))
                 ev = last_ev.get("ev") if last_ev else "QUEUED"
                 text, kind = _EVENTS_STATUS_VIEW.get(
                     ev, (ev, "info"))
@@ -253,7 +253,8 @@ def _paste_status(p):
             # 队列里没有（已完成的任务会被移除）→ 查历史/日志关键词
             url_hint = (url or "").rsplit("/", 1)[-1]
             if url_hint:
-                for e in stats.load_events():
+                from . import runtime_db as _rtdb
+                for e in _rtdb.recent_events(None, limit=500):
                     label = e.get("label") or ""
                     if url_hint in label or e.get("task_id") == ref:
                         text, kind = _EVENTS_STATUS_VIEW.get(
@@ -371,10 +372,8 @@ def _paste_status(p):
             # 无任务表：后台跑完即通知；受理态静态展示
             return "🌸 后台下载中（结果会通知）", "run"
         if routed in ("douyin", "instagram") and ref:
-            last = None
-            for e in stats.load_events():
-                if e.get("task_id") == ref:
-                    last = e
+            from . import runtime_db as _rtdb
+            last = _rtdb.latest_event_for_task(ref)
             if last:
                 text, kind = _EVENTS_STATUS_VIEW.get(
                     last.get("ev"), (last.get("ev") or "处理中", "info"))
@@ -609,7 +608,11 @@ def build_status() -> dict:
     tasks = q.get("tasks") or []
     retry = q.get("retry") or []
     try:
-        s = stats.rebuild_stats(stats.load_events(), days=1)
+        # 只取最近 24h（有界），不全量装载事件流（2026-12-04 CPU 事故）
+        import time as _time
+        from . import runtime_db as _rtdb
+        s = stats.rebuild_stats(
+            _rtdb.events_since(_time.time() - 86400), days=1)
     except Exception as e:  # DB/事件流异常 → 台账回落关键词口径
         logger.warning(f"API 台账重建失败，回落关键词口径：{e}")
         s = stats.collect_stats(1)
