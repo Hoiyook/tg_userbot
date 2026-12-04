@@ -102,9 +102,17 @@ def _resolve_dest(raw):
     d = str(raw or "").strip()
     if not d:
         return None, None
+    # 控制字符（换行/制表等）直接拒——2026-12-04 实测：消息里带换行的
+    # 「RedgectX\n/25.11」建出了名字带换行的目录，文件永远对不上账。
+    if any(ord(ch) < 32 for ch in d):
+        return None, "目录参数含换行/控制字符（请写成 一级/二级）"
     if d.startswith("/"):
+        # 绝对路径只接受 /Volumes 下（数据盘）；手滑写成 /RedgectX 会在
+        # 根目录建不出目录、任务空转（2026-12-04 实测）
+        if not (d == "/Volumes" or d.startswith("/Volumes/")):
+            return None, "绝对路径必须位于 /Volumes 下，或改用相对路径（如 RedgectX/25.11/3）"
         return d.rstrip("/") or "/", None
-    segs = [s for s in d.split("/") if s.strip()]
+    segs = [s.strip() for s in d.split("/") if s.strip()]
     if not segs:
         return None, None
     if any(s in ("..", ".") for s in segs):

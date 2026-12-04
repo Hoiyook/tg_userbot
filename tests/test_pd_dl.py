@@ -63,9 +63,10 @@ class CommandReplyTest(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(pd_dl, '_daemon_api',
                                return_value={'status': 'started',
                                              'tag': 'pd-abc'}) as m:
-            await pd_dl.command_reply('/pd https://pixeldrain.com/l/abc /tmp/dest')
+            await pd_dl.command_reply(
+                '/pd https://pixeldrain.com/l/abc /Volumes/V1/dest')
         body = m.call_args[0][2]
-        self.assertEqual(body['dest'], '/tmp/dest')
+        self.assertEqual(body['dest'], '/Volumes/V1/dest')
 
     async def test_start_relative_dest_joins_root(self):
         """/pd 链接 一级/二级（2026-12-01 owner）：相对目录拼到下载根下，
@@ -86,6 +87,22 @@ class CommandReplyTest(unittest.IsolatedAsyncioTestCase):
             await pd_dl.command_reply(
                 '/pd https://pixeldrain.com/l/abc /Volumes/V1/别处')
         self.assertEqual(m2.call_args[0][2]['dest'], '/Volumes/V1/别处')
+
+    async def test_dest_with_newline_rejected(self):
+        """2026-12-04：消息带换行 → 建出名字带换行的目录，文件对不上账。"""
+        with mock.patch.object(pd_dl, '_daemon_api') as m:
+            out = await pd_dl.command_reply(
+                '/pd https://pixeldrain.com/l/abc RedgectX\n/25.11')
+        m.assert_not_called()
+        self.assertIn('控制字符', out)
+
+    async def test_absolute_dest_outside_volumes_rejected(self):
+        """/RedgectX 这种根路径建不出目录，任务会空转（12-04 实测）。"""
+        with mock.patch.object(pd_dl, '_daemon_api') as m:
+            out = await pd_dl.command_reply(
+                '/pd https://pixeldrain.com/l/abc /RedgectX/25.11/3')
+        m.assert_not_called()
+        self.assertIn('/Volumes', out)
 
     async def test_start_dest_traversal_rejected(self):
         with mock.patch.object(pd_dl, '_daemon_api') as m:
