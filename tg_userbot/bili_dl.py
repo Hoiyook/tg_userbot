@@ -44,6 +44,7 @@ import os
 import re
 import shutil
 import time
+import urllib.error
 import urllib.request
 
 from . import config
@@ -66,6 +67,17 @@ _UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
        "AppleWebKit/537.36 (KHTML, like Gecko) "
        "Chrome/131.0.0.0 Safari/537.36")
 
+# 解析阶段的失败分两类（2026-12-05）：带这个前缀的是网络抖动（短链解析
+# 超时/连接被断/5xx）——链接本身没问题，走常规退避重试；其余（未识别、
+# 短链 4xx）是链接无效，终态。此前一律终态，一条分享被 15s 读超时永久杀掉。
+TRANSIENT_ERR_PREFIX = "b23 短链解析失败"
+
+
+def is_transient_error(err):
+    """解析阶段的失败是否为网络抖动（True → 该重试，False → 终态）。"""
+    return str(err or "").startswith(TRANSIENT_ERR_PREFIX)
+
+
 _BILI_RUNNING = {}   # 在途进度视图（yt-dlp 输出解析线程实时写；非锁——
                      # 串行由 worker 队列保证；/api/status 读它渲染进度条）
 
@@ -73,7 +85,7 @@ _BILI_RUNNING = {}   # 在途进度视图（yt-dlp 输出解析线程实时写�
 # 排队/重试/租约/重启恢复全部收进 bili_tasks 表（runtime_db.TaskDomain），
 # 与 wnacg/asmr 同一套实战语义；_BILI_RUNNING 只承担进度展示。
 from . import runtime_db   # noqa: E402
-from .task_worker import SerialTaskWorker   # noqa: E402
+from .task_worker import SerialTaskWorker, retry_tail   # noqa: E402
 
 
 class _BiliWorker(SerialTaskWorker):
@@ -106,11 +118,19 @@ class _BiliWorker(SerialTaskWorker):
         # 延迟解析（b23 短链/合集归属在领取时才展开——排队不被解析阻断）
         url, kind, err = parse_input(raw)
         if err:
-            # 无效链接终态（不自动重试——链接不会自己变对）；可 /bili retry
-            runtime_db.BILI_TASKS.fail(raw, err, max_attempts=1)
+            if is_transient_error(err):
+                # 网络抖动（短链解析超时/连接被断）——链接本身没问题，走
+                # 常规退避重试。2026-12-05：曾与无效链接一样判终态，一条
+                # 分享被 15s 读超时永久杀掉，只能 /bili retry 手动救。
+                outcome = runtime_db.BILI_TASKS.fail(raw, err)
+                text = (f"❌ B站 链接解析失败：{raw[:60]}"
+                        f"{_retry_tail(raw, outcome)}\n{err}")
+            else:
+                # 无效链接终态（不自动重试——链接不会自己变对）；可 /bili retry
+                runtime_db.BILI_TASKS.fail(raw, err, max_attempts=1)
+                text = f"📺 B站 链接无法识别：{raw[:60]}\n{err}"
             try:
-                await notify.notify_user(
-                    f"📺 B站 链接无法识别：{raw[:60]}\n{err}")
+                await notify.notify_user(text)
             except Exception:
                 pass
             return
@@ -136,10 +156,12 @@ class _BiliWorker(SerialTaskWorker):
                 raise
             except Exception as e:
                 logger.exception(f"[bili] 后台执行异常（{label}）")
-                runtime_db.BILI_TASKS.fail(raw, f"{type(e).__name__}: {e}")
+                outcome = runtime_db.BILI_TASKS.fail(
+                    raw, f"{type(e).__name__}: {e}")
                 try:
                     await notify.notify_user(
-                        f"📺 B站 下载异常（{label}）——已转自动重试："
+                        f"📺 B站 下载异常（{label}）"
+                        f"{_retry_tail(raw, outcome)}："
                         f"{type(e).__name__}: {e}")
                 except Exception:
                     pass
@@ -157,10 +179,9 @@ class _BiliWorker(SerialTaskWorker):
                         f"（{_BILI_RUNNING.get('elapsed', '?')}）\n"
                         f"{where}（CD2 会自动备份上 115）")
             else:
-                row = runtime_db.BILI_TASKS.get(raw) or {}
-                runtime_db.BILI_TASKS.fail(raw, note or "下载失败")
-                text = (f"❌ B站 下载失败：{label}——已转自动重试"
-                        f"（第 {row.get('attempts', '?')}/5 次）")
+                note = note or "下载失败"
+                outcome = runtime_db.BILI_TASKS.fail(raw, note)
+                text = f"❌ B站 下载失败：{label}{_retry_tail(raw, outcome)}"
             if note:
                 text += "\n" + note
             try:
@@ -173,6 +194,12 @@ class _BiliWorker(SerialTaskWorker):
 
 
 _WORKER = _BiliWorker()
+
+
+def _retry_tail(raw, outcome):
+    """失败通知的结尾（文案见 task_worker.retry_tail；上限 5 次）。"""
+    return retry_tail(runtime_db.BILI_TASKS, raw, outcome,
+                      limit=5, retry_cmd="/bili retry")
 
 
 def _label_for(url, kind):
@@ -348,8 +375,13 @@ def parse_input(arg):
             arg = m.group(0).rstrip("。，！？；)")
         try:
             arg = resolve_short(arg)
+        except urllib.error.HTTPError as e:
+            if e.code < 500:
+                # 短链本身不存在/已失效——链接不会自己变对（终态）
+                return "", "video", f"b23 短链不存在或已失效（HTTP {e.code}）"
+            return "", "video", f"{TRANSIENT_ERR_PREFIX}：{type(e).__name__}: {e}"
         except Exception as e:
-            return "", "video", f"b23 短链解析失败：{type(e).__name__}: {e}"
+            return "", "video", f"{TRANSIENT_ERR_PREFIX}：{type(e).__name__}: {e}"
     m = PLAYLIST_RE.search(arg)
     if m:
         kind = "合集" if m.group(2) == "collectiondetail" else "系列"

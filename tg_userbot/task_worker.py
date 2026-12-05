@@ -181,6 +181,24 @@ class DomainWorker(SerialTaskWorker):
             return []
 
 
+def retry_tail(domain, key, outcome, limit=5, retry_cmd="retry"):
+    """TaskDomain 任务失败通知的结尾文案（bili/x/pixiv 三处共用）。
+
+    还会重试 → 「——已转自动重试（第 n/limit 次）」；到上限 →
+    「——已重试 n 次仍失败，不再自动重试（<retry_cmd> <id> 可重投）」。
+
+    attempts 必须在 domain.fail() **之后**读（fail 内自增）。三个 worker
+    此前都先读后写，首次失败显示「第 0/N 次」；到上限的那次还写「已转
+    自动重试」（2026-12-05 owner 实测）。outcome 是 fail() 的返回值
+    （PENDING=已重投 / FAILED=终态）。"""
+    row = domain.get(key) or {}
+    n = row.get("attempts", "?")
+    if outcome == domain.FAILED:
+        return (f"——已重试 {n} 次仍失败，不再自动重试"
+                f"（{retry_cmd} {row.get('id', '?')} 可重投）")
+    return f"——已转自动重试（第 {n}/{limit} 次）"
+
+
 async def download_with_watchdog(url, dest, expected=None, check=30.0,
                                  stall=240.0, download_fn=None, label="下载",
                                  executor=None):

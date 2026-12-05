@@ -97,6 +97,28 @@ class ParseInputTest(unittest.TestCase):
         self.assertIsNone(err)
         rs.assert_called_once_with("https://b23.tv/m91lXr4")
 
+    def test_b23_resolve_network_error_is_transient(self):
+        """短链解析超时/连接失败 → err 标成可重试（is_transient_error）。"""
+        import urllib.error
+        for exc in (TimeoutError("The read operation timed out"),
+                    urllib.error.URLError("connection refused"),
+                    urllib.error.HTTPError(
+                        "https://b23.tv/x", 503, "Service Unavailable",
+                        None, None)):
+            with mock.patch.object(bili_dl, "resolve_short", side_effect=exc):
+                _, _, err = bili_dl.parse_input("https://b23.tv/xyz123")
+            self.assertTrue(bili_dl.is_transient_error(err), repr(exc))
+
+    def test_b23_resolve_404_is_permanent(self):
+        """短链本身 404 → 无效链接（终态），不该按网络抖动重试。"""
+        import urllib.error
+        exc = urllib.error.HTTPError("https://b23.tv/gone", 404, "Not Found",
+                                     None, None)
+        with mock.patch.object(bili_dl, "resolve_short", side_effect=exc):
+            _, _, err = bili_dl.parse_input("https://b23.tv/gone")
+        self.assertFalse(bili_dl.is_transient_error(err))
+        self.assertIn("404", err)
+
     def test_collection_and_series_urls(self):
         # 合集：规范重建（丢噪声参数、保留 sid），kind=合集
         url, kind, err = bili_dl.parse_input(
@@ -623,6 +645,77 @@ class CommandTest(_DbTestCase):
         row = runtime_db.BILI_TASKS.get("垃圾输入")
         self.assertEqual(row["status"], "FAILED")
         self.assertEqual(len(notes), 1)
+
+    def test_transient_resolve_failure_is_retried_not_terminal(self):
+        """短链解析的网络超时 → 退避重投，不是终态。
+
+        2026-12-05 实测：b23 读超时 15s 被当成「无效链接」判 FAILED，
+        分享永久丢失，只能 /bili retry 手动救。"""
+        notes = []
+
+        async def fake_notify(text):
+            notes.append(text)
+
+        runtime_db.BILI_TASKS.enqueue("https://b23.tv/7d9XGUB")
+        task = runtime_db.BILI_TASKS.claim_next()
+        err = (f"{bili_dl.TRANSIENT_ERR_PREFIX}：TimeoutError: "
+               "The read operation timed out")
+        with mock.patch.object(bili_dl, "parse_input",
+                               return_value=("", "video", err)), \
+             mock.patch("tg_userbot.notify.notify_user", fake_notify):
+            asyncio.run(bili_dl._WORKER.process(task))
+        row = runtime_db.BILI_TASKS.get("https://b23.tv/7d9XGUB")
+        self.assertEqual(row["status"], "PENDING", "网络抖动必须回队列")
+        self.assertEqual(row["attempts"], 1)
+        self.assertIsNotNone(row["next_retry_at"])
+        self.assertEqual(len(notes), 1)
+        self.assertIn("第 1/5 次", notes[0])
+        self.assertNotIn("链接无法识别", notes[0])
+
+    def test_failure_notice_counts_current_attempt(self):
+        """失败通知的次数是 fail() 自增后的值（曾先读后写显示「第 0/5 次」）。"""
+        notes = []
+
+        async def fake_notify(text):
+            notes.append(text)
+
+        runtime_db.BILI_TASKS.enqueue("BV1x")
+        task = runtime_db.BILI_TASKS.claim_next()
+        with mock.patch.object(bili_dl, "run_bili",
+                               return_value=(False, "yt-dlp 退出码 1")), \
+             mock.patch.object(bili_dl, "parse_input",
+                               return_value=("BV1x", "video", None)), \
+             mock.patch("tg_userbot.notify.notify_user", fake_notify):
+            asyncio.run(bili_dl._WORKER.process(task))
+        self.assertEqual(runtime_db.BILI_TASKS.get("BV1x")["status"],
+                         "PENDING")
+        self.assertIn("第 1/5 次", notes[0])
+        self.assertNotIn("第 0/5 次", notes[0])
+
+    def test_failure_notice_says_terminal_at_limit(self):
+        """第 5 次失败 → 终态，通知不再写「已转自动重试」而是给重投指引。"""
+        notes = []
+
+        async def fake_notify(text):
+            notes.append(text)
+
+        runtime_db.BILI_TASKS.enqueue("BV1x")
+        for _ in range(4):
+            runtime_db.BILI_TASKS.fail("BV1x", "yt-dlp 退出码 1")
+        runtime_db.BILI_TASKS.update("BV1x", next_retry_at=0)   # 跳过退避
+        task = runtime_db.BILI_TASKS.claim_next()
+        self.assertEqual(task["url"], "BV1x")
+        with mock.patch.object(bili_dl, "run_bili",
+                               return_value=(False, "yt-dlp 退出码 1")), \
+             mock.patch.object(bili_dl, "parse_input",
+                               return_value=("BV1x", "video", None)), \
+             mock.patch("tg_userbot.notify.notify_user", fake_notify):
+            asyncio.run(bili_dl._WORKER.process(task))
+        row = runtime_db.BILI_TASKS.get("BV1x")
+        self.assertEqual((row["status"], row["attempts"]), ("FAILED", 5))
+        self.assertIn("已重试 5 次仍失败", notes[0])
+        self.assertIn(f"/bili retry {row['id']}", notes[0])
+        self.assertNotIn("已转自动重试", notes[0])
 
 
 class RestartRecoveryTest(_DbTestCase):
