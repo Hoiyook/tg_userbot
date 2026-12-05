@@ -298,6 +298,34 @@ class CommandTest(_DbTestCase):
         self.assertIn("新增 5 个", notes[0])
         self.assertEqual(pixiv_dl._PIX_RUNNING, {})
 
+    def test_failure_notice_counts_current_attempt(self):
+        """失败通知的次数是 fail() 自增后的值（曾先读后写显示「第 0/3 次」，
+        且硬编码的 /3 与实际上限 5 不符）；第 5 次失败 → 终态 + 重投指引，
+        不再写「已转自动重试」。"""
+        notes = []
+
+        async def fake_notify(text):
+            notes.append(text)
+
+        runtime_db.XI_TASKS.enqueue("93028519")
+        task = runtime_db.XI_TASKS.claim_next()
+        with mock.patch.object(pixiv_dl, "run_user",
+                               return_value=(0, "gallery-dl 退出码 1")), \
+             mock.patch("tg_userbot.notify.notify_user", fake_notify):
+            asyncio.run(pixiv_dl._WORKER.process(task))
+            self.assertIn("第 1/5 次", notes[0])
+            self.assertNotIn("第 0/", notes[0])
+            for _ in range(2, 6):   # 跳过退避再败四次，到上限
+                runtime_db.XI_TASKS.update("93028519", next_retry_at=0)
+                runtime_db.XI_TASKS.claim_next()
+                asyncio.run(pixiv_dl._WORKER.process(task))
+        self.assertIn("第 2/5 次", notes[1])
+        row = runtime_db.XI_TASKS.get("93028519")
+        self.assertEqual((row["status"], row["attempts"]), ("FAILED", 5))
+        self.assertIn("已重试 5 次仍失败", notes[4])
+        self.assertIn(f"/pixiv retry {row['id']}", notes[4])
+        self.assertNotIn("已转自动重试", notes[4])
+
 
 class RestartRecoveryTest(_DbTestCase):
     """停机/租约路径（DB 队列语义；RUNNING_MARK 已随迁移移除）。"""

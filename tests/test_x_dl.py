@@ -262,6 +262,38 @@ class CommandTest(_DbTestCase):
         self.assertIn("新增 5 个", notes[0])
         self.assertEqual(x_dl._X_RUNNING, {})
 
+    def test_failure_notice_counts_current_attempt(self):
+        """失败通知的次数是 fail() 自增后的值（曾先读后写显示「第 0/3 次」，
+        且硬编码的 /3 与实际上限 5 不符——线上 xn_tasks #13 attempts=5）；
+        第 5 次失败 → 终态 + 重投指引，不再写「已转自动重试」。"""
+        notes = []
+
+        async def fake_notify(text):
+            notes.append(text)
+
+        runtime_db.XN_TASKS.enqueue("@Au")
+        task = runtime_db.XN_TASKS.claim_next()
+        with mock.patch.object(x_dl, "run_author",
+                               return_value=(0, "yt-dlp 退出码 1")), \
+             mock.patch.object(x_dl, "normalize_target",
+                               return_value=("@Au", "https://x.com/Au",
+                                             "@Au", None)), \
+             mock.patch("tg_userbot.notify.notify_user", fake_notify):
+            asyncio.run(x_dl._WORKER.process(task))
+            self.assertIn("第 1/5 次", notes[0])
+            self.assertNotIn("第 0/", notes[0])
+            for _ in range(2, 6):   # 跳过退避再败四次，到上限
+                runtime_db.XN_TASKS.update("@Au", next_retry_at=0)
+                runtime_db.XN_TASKS.claim_next()
+                asyncio.run(x_dl._WORKER.process(task))
+        self.assertIn("第 2/5 次", notes[1])
+        self.assertIn("已转自动重试", notes[3], "第 4 次失败仍会重试")
+        row = runtime_db.XN_TASKS.get("@Au")
+        self.assertEqual((row["status"], row["attempts"]), ("FAILED", 5))
+        self.assertIn("已重试 5 次仍失败", notes[4])
+        self.assertIn(f"/x retry {row['id']}", notes[4])
+        self.assertNotIn("已转自动重试", notes[4])
+
 
 class AutoRouteTest(_DbTestCase):
     """分享链接自动识别（2026-11-05 owner：直接发 x.com 链接即下载）。"""

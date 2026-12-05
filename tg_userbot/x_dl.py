@@ -29,7 +29,7 @@ from .spawn import spawn
 from . import config
 from . import runtime_db
 from .log import logger
-from .task_worker import DomainWorker
+from .task_worker import DomainWorker, retry_tail
 
 GALLERY_DL = os.path.join(os.path.dirname(config.__file__),
                           "..", ".venv", "bin", "gallery-dl")
@@ -333,6 +333,13 @@ def normalize_target(raw):
     return f"@{a}", f"https://x.com/{a}", f"@{a}", None
 
 
+def _retry_tail(domain, key, outcome):
+    """失败通知的结尾（文案见 task_worker.retry_tail）。上限 = fail() 的
+    默认 5 次——文案曾硬编码「/3 次」，与实际重试上限不符（2026-12-05
+    线上 xn_tasks #13 attempts=5 实证）。"""
+    return retry_tail(domain, key, outcome, limit=5, retry_cmd="/x retry")
+
+
 class _XWorker(DomainWorker):
     name = "🐦 x"
 
@@ -383,19 +390,19 @@ class _XWorker(DomainWorker):
                 raise
             except Exception as e:
                 logger.exception(f"[x] 后台执行异常（{label}）")
-                self.domain.fail(raw, f"{type(e).__name__}: {e}")
+                outcome = self.domain.fail(raw, f"{type(e).__name__}: {e}")
                 try:
                     await notify.notify_user(
-                        f"🐦 X 下载异常（{label}）——已转自动重试："
+                        f"🐦 X 下载异常（{label}）{_retry_tail(self.domain, raw, outcome)}："
                         f"{type(e).__name__}: {e}")
                 except Exception:
                     pass
                 return
             if note.startswith("❌") or "退出码" in note:
-                row = self.domain.get(raw) or {}
-                self.domain.fail(raw, note or "下载失败")
-                text = (f"❌ X 下载失败（{label}）：{note[:120]}——"
-                        f"已转自动重试（第 {row.get('attempts', '?')}/3 次）")
+                note = note or "下载失败"
+                outcome = self.domain.fail(raw, note)
+                text = (f"❌ X 下载失败（{label}）：{note[:120]}"
+                        f"{_retry_tail(self.domain, raw, outcome)}")
             else:
                 self.domain.complete(raw)
                 from .history import append_history
