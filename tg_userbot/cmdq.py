@@ -188,29 +188,87 @@ async def execute_ledger_row(row, stale_days=None, confirmed=False,
             await _mark(chat_id, msg_id, _STALE_MARK)
             logger.info(f"📥 回放跳过（过期 🛰）：{text[:40]}")
             return runtime_db.CMD_STALE
-        runtime_db.finish_cmd(chat_id, msg_id, runtime_db.CMD_RUNNING)
         payload = text.strip()[len(APP_RELAY_MARKER):].strip()
         # request_id 前缀分离（与 api_server._split_relay_payload 同规则，
-        # 独立实现避免 import 入口模块——架构守卫）
-        parts = payload.split(" ", 2)
+        # 独立实现避免 import 入口模块——架构守卫）：只切第一段空格，
+        # 其余整体是原文。2026-12-05：曾 split(" ", 2) 只取 parts[1]，
+        # 「标题 + 链接」的链接落在 parts[2] 被丢——带标题的分享回放全是
+        # 「未识别」（当日日志 10/10），断连补漏形同虚设。
+        parts = payload.split(" ", 1)
         request_id = None
         body = payload
-        if (len(parts) >= 2 and len(parts[0]) == 32
+        if (len(parts) == 2 and len(parts[0]) == 32
                 and all(c in "0123456789abcdefABCDEF" for c in parts[0])):
-            request_id, body = parts[0], parts[1]
-        decision = _routing.classify(body, allow=_routing.SURFACE_API)
-        if not decision.handled:
-            result = {"ok": False, "routed": None}
-        else:
-            res = await _routing.execute(decision, surface="app")
-            # RouteResult 没有 .ok 字段（2026-11-30 实测 AttributeError）：
-            # 该异常会中断整批回放，后续截图里的 PENDING 遗孤就是这么来的。
-            result = {"ok": bool(getattr(res, "handled", True)),
-                      "routed": getattr(res, "kind", None)}
+            request_id, body = parts[0], parts[1].strip()
+        # 幂等台账：与实时链路（api_server.dispatch_link_text）同一张
+        # api_requests（2026-12-05）。实时已受理的分享不再二次分流（此前
+        # 每条中转都被回放再路由一遍）；实时漏掉的（断连窗口）由这里首次
+        # 认领并执行。台账不可用按无幂等继续——它只防重复，不是任务真相源。
+        claimed = False
+        if request_id:
+            try:
+                claim_state, _first = runtime_db.api_request_claim(request_id)
+            except Exception as e:
+                logger.warning(f"📥 🛰 回放幂等台账不可用（按无幂等继续）：{e}")
+                claim_state = "new"
+            if claim_state == "done":
+                runtime_db.finish_cmd(chat_id, msg_id, runtime_db.CMD_SUCCESS)
+                await _mark(chat_id, msg_id, _OK_MARK)
+                logger.info(f"📥 回放跳过 🛰 中转（实时链路已受理）：{body[:48]}")
+                return runtime_db.CMD_SUCCESS
+            if claim_state == "processing":
+                # 实时链路正在处理：留 PENDING，下轮回放/重投扫描再看
+                logger.info(f"📥 回放暂缓 🛰 中转（实时链路处理中）：{body[:48]}")
+                return runtime_db.CMD_PENDING
+            claimed = True
+        runtime_db.finish_cmd(chat_id, msg_id, runtime_db.CMD_RUNNING)
+        # 消息替身：抖音/Instagram 分流读 message.id / message.message
+        # （id 用真实消息 id——与实时链路同键，处理中会被判重跳过）
+        shim = _ReplayMessage(msg_id, body)
+        try:
+            decision = _routing.classify(body, allow=_routing.SURFACE_API,
+                                         message=shim)
+            if not decision.handled:
+                res, result = None, {"ok": False, "routed": None}
+            else:
+                res = await _routing.execute(decision, surface="app")
+                # RouteResult 没有 .ok 字段（2026-11-30 实测 AttributeError）：
+                # 该异常会中断整批回放，后续截图里的 PENDING 遗孤就是这么来的。
+                result = {"ok": bool(getattr(res, "handled", True)),
+                          "routed": getattr(res, "kind", None),
+                          "message": getattr(res, "message", "") or ""}
+        except BaseException:
+            # 含 CancelledError：认领必须释放，否则实时链路漏掉、回放又
+            # 没跑完的分享会被后来的回放当成「处理中」而卡住
+            if claimed:
+                try:
+                    runtime_db.api_request_release(request_id)
+                except Exception:
+                    pass
+            raise
+        if claimed:
+            try:
+                if result.get("ok"):
+                    runtime_db.api_request_complete(request_id, result)
+                else:
+                    # 失败结果不缓存（同实时链路）：未识别的分享日后可再回放
+                    runtime_db.api_request_release(request_id)
+            except Exception as e:
+                logger.warning(f"📥 🛰 回放幂等台账写入失败（忽略）：{e}")
         runtime_db.finish_cmd(chat_id, msg_id, runtime_db.CMD_SUCCESS)
-        await _mark(chat_id, msg_id, "✅" if result.get("ok") else "❌")
-        logger.info(f"📥 回放受理 🛰 中转：{payload[:48]} → "
+        await _mark(chat_id, msg_id,
+                    _OK_MARK if result.get("ok") else _FAIL_MARK)
+        logger.info(f"📥 回放受理 🛰 中转：{body[:48]} → "
                     f"{result.get('routed') or '未识别'}")
+        if claimed and result.get("ok"):
+            # 回放首次受理（实时链路漏掉的那条）：补发与实时链路同款的
+            # 受理回执——app 端拿不到同步回执，全靠这条通知知道分享进来了
+            try:
+                from . import notify as _notify
+                await _notify.notify_user(
+                    f"📲 分享直达已受理（离线补投）\n{result.get('message', '')}")
+            except Exception:
+                pass
         return runtime_db.CMD_SUCCESS
     """执行台账里一条 PENDING 指令；终态落账 + 标记。返回终态。"""
     if time.time() - float(row["received_at"] or 0) > stale_days * 86400:

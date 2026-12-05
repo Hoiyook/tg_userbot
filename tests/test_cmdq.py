@@ -349,6 +349,106 @@ class CrossClientDedupeTest(_DbCase):
             runtime_db.get_cmd_status(8942353476, 200971)["status"],
             runtime_db.CMD_SUCCESS)
 
+    # ── 🛰 中转回放：正文完整 + 幂等台账（2026-12-05）────────────────
+    def _replay_relay(self, text, msg_id, decision=None, execute=None):
+        """跑一次 🛰 中转回放。返回 (res, classify 收到的入参, execute)。"""
+        from tg_userbot import routing
+        from datetime import datetime, timezone
+        state.client = _Cli([_Msg(msg_id, text,
+                                  date=datetime.now(timezone.utc))])
+        self.addCleanup(setattr, state, "client", None)
+        seen = {}
+
+        def fake_classify(body, allow=None, message=None):
+            seen["body"], seen["message"] = body, message
+            return decision if decision is not None else mock.Mock(
+                handled=True, urls=(), kind="bili", text=body,
+                message=message)
+
+        ex = execute if execute is not None else mock.AsyncMock(
+            return_value=routing.RouteResult(kind="bili", message="ok"))
+        # 首次受理会补发回执通知——测试不触网
+        from tg_userbot import notify as _notify
+        with mock.patch.object(routing, "classify",
+                               side_effect=fake_classify), \
+             mock.patch.object(routing, "execute", new=ex), \
+             mock.patch.object(_notify, "notify_user",
+                               new=mock.AsyncMock()) as ntf:
+            res = asyncio.run(cmdq.replay_chat(8942353476))
+        seen["notify"] = [c.args[0] for c in ntf.await_args_list]
+        return res, seen, ex
+
+    def test_relay_replay_keeps_whole_body_after_request_id(self):
+        """🛰 回放拆 request_id 只切第一段空格：「标题 + 链接」的正文必须
+        完整进分类。曾 split(" ", 2) 只取 parts[1]，链接落在 parts[2]
+        被丢——带标题的分享回放全是「未识别」（2026-12-05 日志 10/10），
+        断连补漏形同虚设。首次受理 → 幂等台账落 DONE。"""
+        rid = "b" * 32
+        res, seen, ex = self._replay_relay(
+            "🛰 " + rid + " 不准喊妈妈 https://b23.tv/jlST7uP", 200972)
+        self.assertEqual(seen["body"], "不准喊妈妈 https://b23.tv/jlST7uP")
+        ex.assert_awaited_once()
+        self.assertEqual(res["executed"], 1)
+        self.assertEqual(runtime_db.api_request_claim(rid)[0], "done")
+        self.assertEqual(len(seen["notify"]), 1, "首次受理要补发回执")
+        self.assertIn("分享直达已受理", seen["notify"][0])
+
+    def test_relay_replay_passes_message_shim(self):
+        """抖音/Instagram 路由要读 message.id / message.message——回放
+        得给替身（id 用真实消息 id：与实时链路同键，处理中会被判重）。"""
+        rid = "a" * 32
+        _res, seen, _ex = self._replay_relay(
+            "🛰 " + rid + " 标题 https://v.douyin.com/xxxx/", 200977)
+        self.assertIsNotNone(seen["message"])
+        self.assertEqual(seen["message"].id, 200977)
+        self.assertEqual(seen["message"].message,
+                         "标题 https://v.douyin.com/xxxx/")
+
+    def test_relay_replay_skips_when_live_path_already_accepted(self):
+        """实时链路已受理（幂等台账 DONE）→ 回放不得二次分流。"""
+        rid = "c" * 32
+        runtime_db.api_request_claim(rid)
+        runtime_db.api_request_complete(rid, {"ok": True, "routed": "bili"})
+        res, seen, ex = self._replay_relay(
+            "🛰 " + rid + " 标题 https://b23.tv/xxxx", 200973)
+        ex.assert_not_awaited()
+        self.assertEqual(res["executed"], 1)
+        self.assertEqual(seen["notify"], [], "实时已受理过，不再发回执")
+        self.assertEqual(
+            runtime_db.get_cmd_status(8942353476, 200973)["status"],
+            runtime_db.CMD_SUCCESS)
+
+    def test_relay_replay_waits_while_live_path_in_flight(self):
+        """实时链路正在处理（PROCESSING）→ 留 PENDING 下轮再看，不抢跑。"""
+        rid = "d" * 32
+        runtime_db.api_request_claim(rid)
+        res, _seen, ex = self._replay_relay(
+            "🛰 " + rid + " 标题 https://b23.tv/yyyy", 200974)
+        ex.assert_not_awaited()
+        self.assertEqual((res["executed"], res["failed"]), (0, 0))
+        self.assertEqual(
+            runtime_db.get_cmd_status(8942353476, 200974)["status"],
+            runtime_db.CMD_PENDING)
+
+    def test_relay_replay_failure_releases_claim(self):
+        """回放执行炸了/未识别 → 释放认领（同实时链路：失败结果不缓存），
+        否则同一分享永远回放不了；单条异常照旧不连累整批。"""
+        rid = "e" * 32
+        res, _seen, _ex = self._replay_relay(
+            "🛰 " + rid + " 标题 https://b23.tv/zzzz", 200975,
+            execute=mock.AsyncMock(side_effect=RuntimeError("boom")))
+        self.assertEqual(res["failed"], 1)
+        self.assertEqual(runtime_db.api_request_claim(rid)[0], "new")
+        self.assertEqual(
+            runtime_db.get_cmd_status(8942353476, 200975)["status"],
+            runtime_db.CMD_FAILED)
+        rid2 = "f" * 32
+        self._replay_relay(
+            "🛰 " + rid2 + " 随便一段文字", 200976,
+            decision=mock.Mock(handled=False, urls=(), kind="none"))
+        self.assertEqual(runtime_db.api_request_claim(rid2)[0], "new",
+                         "未识别的结果不缓存")
+
     def test_single_row_error_does_not_strand_batch(self):
         from datetime import datetime, timezone
         now = datetime.now(timezone.utc)
