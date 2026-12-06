@@ -250,6 +250,40 @@ class LocalProgressTest(unittest.TestCase):
                                return_value=self.state_dir):
             self.assertIsNone(pd_dl._local_progress("pd-NOPE"))
 
+    def test_partial_blocks_count_toward_bytes(self):
+        """正在拉的分块计入字节进度（2026-12-06）。
+
+        此前只认 .ok，几十 GB 的任务在面板上长时间显示 0%，用户以为卡死
+        （实测 4 小时里已下 200MB 仍显示 0.0/80.0GB）。.part-NN 就在目标
+        目录里，累加即真实进度。"""
+        with open(os.path.join(self.dest, "a.rar.part-00"), "wb") as f:
+            f.write(b"x" * 60)
+        p = self._progress()
+        self.assertEqual(p["done_files"], 0)
+        self.assertEqual(p["done_bytes"], 60)
+        self.assertEqual(p["pct"], 10.0)   # 60 / 600
+
+    def test_partial_blocks_use_asset_name_rule(self):
+        """清单里带空格的名字，分块名是 GitHub 净化过的（空格→点）——
+        按清单原名找 .part 会漏计。"""
+        with open(os.path.join(self.state_dir, "pd-TEST.tsv"), "a") as f:
+            f.write("id4\td e.rar\t100\tsha4\n")
+        with open(os.path.join(self.dest, "d.e.rar.part-00"), "wb") as f:
+            f.write(b"y" * 40)
+        p = self._progress()
+        self.assertEqual(p["done_bytes"], 40, "d.e.rar.part-00 应计 40 字节")
+
+    def test_done_bytes_never_exceed_total(self):
+        """分块累加 + .ok 可能重复计（.ok 存在时文件也在）——封顶到总量。"""
+        with open(os.path.join(self.dest, "a.rar"), "wb") as f:
+            f.write(b"x" * 100)
+        open(os.path.join(self.dest, "a.rar.ok"), "w").close()
+        with open(os.path.join(self.dest, "a.rar.part-00"), "wb") as f:
+            f.write(b"x" * 100)   # 陈旧残留分块
+        p = self._progress()
+        self.assertEqual(p["done_bytes"], 100)
+        self.assertLessEqual(p["done_bytes"], p["total_bytes"])
+
     def test_missing_dest_returns_none(self):
         with open(os.path.join(self.state_dir, "pd-TEST.dest"), "w") as f:
             f.write(os.path.join(self.d, "gone"))

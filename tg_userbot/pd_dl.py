@@ -13,6 +13,7 @@ tag 规则：/l/<id> → pd-<id>；/file/<id>、/u/<id> → pd-f-<id>。
 """
 import json
 import os
+import re
 import time
 import asyncio
 import urllib.error
@@ -253,11 +254,24 @@ def _state_dir():
     return os.path.expanduser('~/.pd_state')
 
 
+def _asset_name(name):
+    """清单文件名 → 云端中转分块名前缀（与 pd.sh 的 asset_name 同规则）。
+
+    GitHub 资产名净化：非 [A-Za-z0-9._-] → '.'，连续点折叠，去首尾点。
+    分块落盘名是 `<asset_name>.part-NN`——按清单原名找会漏计带空格的名字。
+    """
+    s = re.sub(r'[^A-Za-z0-9._-]', '.', str(name or ''))
+    s = re.sub(r'\.\.*', '.', s)
+    return s.strip('.')
+
+
 def _local_progress(tag):
     """从 ~/.pd_state 清单 + dest 目录算下载进度；数据不齐返回 None。
 
-    .ok 是 pd.sh 校验 SHA256 后落的标记 = 文件真正完成；当前文件取
-    清单里第一个没有 .ok 的行（.part 在 gh 拉取阶段不可见，不猜）。"""
+    .ok 是 pd.sh 校验 SHA256 后落的标记 = 文件真正完成；正在拉的分块
+    （`<asset>.part-NN`）也计入字节进度（2026-12-06）——此前只认 .ok，
+    几十 GB 的任务在面板上长时间显示 0%，用户以为卡死（实测 4 小时下了
+    200MB 仍显示 0.0/80.0GB）。字节数封顶到清单总量，防陈旧残留分块虚高。"""
     state_tsv = os.path.join(_state_dir(), f'{tag}.tsv')
     if not os.path.isfile(state_tsv):
         return None
@@ -287,6 +301,21 @@ def _local_progress(tag):
     done_files = 0
     done_bytes = 0
     current = None
+    try:
+        entries = os.listdir(dest)
+    except OSError:
+        entries = []
+    # 分块字节按前缀归并（一次 listdir，O(n)）
+    part_bytes = {}
+    for f in entries:
+        i = f.find('.part-')
+        if i <= 0:
+            continue
+        try:
+            part_bytes[f[:i]] = (part_bytes.get(f[:i], 0)
+                                 + os.path.getsize(os.path.join(dest, f)))
+        except OSError:
+            pass
     for name, sz in rows:
         # 完成判定：.ok 标记 **或** 成品文件存在且尺寸一致（2026-12-02：
         # 任务完成时 pd.sh 会清掉 .ok（"目录干净=完成"），只认标记会把
@@ -297,9 +326,13 @@ def _local_progress(tag):
         if donep:
             done_files += 1
             done_bytes += sz
-        elif current is None:
-            current = name
+        else:
+            done_bytes += part_bytes.get(_asset_name(name), 0)
+            if current is None:
+                current = name
     total_bytes = sum(sz for _, sz in rows)
+    if total_bytes and done_bytes > total_bytes:
+        done_bytes = total_bytes     # 陈旧残留分块不计入超过总量
     alive = done_files < len(rows)
     return {
         'total_files': len(rows),
