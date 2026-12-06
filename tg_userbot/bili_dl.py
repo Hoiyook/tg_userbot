@@ -49,7 +49,7 @@ import urllib.request
 
 from . import config
 from .log import logger
-from .x_dl import _run_proc
+from .x_dl import _run_proc, terminate_children
 
 YTDLP = os.path.join(os.path.dirname(config.__file__),
                      "..", ".venv", "bin", "yt-dlp")
@@ -95,12 +95,20 @@ class _BiliWorker(SerialTaskWorker):
         super().__init__()
         self.poll_seconds = 5.0
         self.idle_sleep = 5.0    # 任务间 5s 间隔（防 429，原待办 kick 语义）
-        self.inner_task = None   # 在途 yt-dlp 线程包装（/bili stop 取消用）
-        self._stop_flag = False  # True：取消时标 FAILED 终态（不回队列）
+        # 周期租约回收（租约 900s）：此前只有启动回收——重启若发生在租约内，
+        # 硬杀遗留的 PROCESSING 要等下一次重启才被捡回（2026-12-07）
+        self.recover_seconds = 300.0
 
     def startup_banner(self):
         return ("📺 bili worker 已启动（串行一次一条，任务间 5s，"
                 "yt-dlp archive 增量去重）")
+
+    def recover_periodic(self):
+        runtime_db.BILI_TASKS.recover_expired()
+
+    def stop_children(self):
+        # yt-dlp 走 x_dl._run_proc，与 gallery-dl 共用同一个 _PROCS
+        return terminate_children()
 
     def claim(self):
         return runtime_db.BILI_TASKS.claim_next()
@@ -145,14 +153,14 @@ class _BiliWorker(SerialTaskWorker):
             try:
                 ok, note = await self.inner_task
             except asyncio.CancelledError:
-                # 两种取消：/bili stop（_stop_flag → FAILED 终态）与停机
-                # （无标志 → 框架 release 回 PENDING，重启自动续跑）。
-                # 先落终态再 raise——框架 release 的 WHERE status=
-                # PROCESSING 对已 FAILED 的行是 no-op
-                if self._stop_flag:
+                # 两种取消：/bili stop（_stop_flag → FAILED 终态后**正常
+                # 返回**，worker 继续消费队列）与停机（上抛，框架 release
+                # 回 PENDING，重启自动续跑）。撞车判定见 _cancel_is_shutdown。
+                if self._stop_flag and not self._cancel_is_shutdown():
                     runtime_db.BILI_TASKS.fail(raw, "用户停止",
                                                max_attempts=1)
                     self._stop_flag = False
+                    return
                 raise
             except Exception as e:
                 logger.exception(f"[bili] 后台执行异常（{label}）")
@@ -222,16 +230,17 @@ def release_inflight():
 
 
 def bili_stop():
-    """/bili stop：取消在途并标 FAILED 终态（不自动重试），队列继续下一条。
+    """/bili stop：取消在途并标 FAILED 终态（不自动重试），worker 继续消费。
 
     与旧语义差异（2026-11-05 迁移）：旧=放弃任务需重发链接；新=任务标失败
-    可 /bili retry <id> 重投；队列后续任务不受影响自动继续。"""
+    可 /bili retry <id> 重投；队列后续任务不受影响自动继续。
+
+    动作收在 SerialTaskWorker.request_user_stop（置停止信号 → terminate
+    yt-dlp → 取消包装任务）。"""
     if not _BILI_RUNNING:
         return "ℹ️ 没有 B站 下载在跑"
     label = _BILI_RUNNING.get("label", "?")
-    _WORKER._stop_flag = True
-    if _WORKER.inner_task is not None:
-        _WORKER.inner_task.cancel()
+    _WORKER.request_user_stop()
     left = runtime_db.BILI_TASKS.count(status="PENDING")
     return (f"🛑 已停止「{label}」（不再自动重试，/bili retry <id> 可重投）；"
             f"队列剩 {left} 条继续自动跑")

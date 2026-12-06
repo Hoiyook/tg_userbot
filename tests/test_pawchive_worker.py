@@ -56,6 +56,7 @@ class _WorkerDbTestCase(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(runtime_db.close_db)
         self.assertTrue(runtime_db.init_db())
         worker.resume()
+        worker._NET_STATE.update(ok=True, checked_at=0.0, notified=False)
         worker.release_inflight()
         self.addCleanup(worker.release_inflight)
         # 里程碑计数复位（模块级全局，跨用例隔离）
@@ -427,6 +428,9 @@ class RateLimitTest(_WorkerDbTestCase):
 
     async def test_429_auto_requeue_sweep(self):
         """纯 429 失败帖：扫描自动重投；attempts 超限的不动。"""
+        # 节流时间戳是模块级的：主循环用例（NetworkGateTest）跑过会把
+        # 它设为当前时刻，这里必须重置，否则本用例被节流成 (0, 0)
+        worker._LAST_429_SWEEP = None
         runtime_db.enqueue_pawchive_posts("patreon", "42", "C", [
             _post("301"), _post("302")])
         rows = runtime_db.list_pawchive_posts(limit=10)
@@ -560,6 +564,10 @@ class DownloadOneHttpTest(_WorkerDbTestCase):
         client_factory = lambda **kw: real_client(
             transport=transport, **kw)
 
+        # 可达性缓存是模块级的：测试之间必须清掉，否则上一个用例的探测
+        # 结果会让本用例走错分支（环境不通 → 不烧额度 → 无限循环）
+        worker._NET_STATE.update(ok=True, checked_at=0.0, notified=False)
+
         calls = {"n": 0}
 
         def progress(c, t):
@@ -686,6 +694,42 @@ class DownloadOneHttpTest(_WorkerDbTestCase):
             result = asyncio.run(
                 asyncio.to_thread(worker._download_one, post, f,
                                   lambda c, t: None))
+        self.assertEqual(result[0], "failed")
+        self.assertEqual(state_n["n"], worker._DOWNLOAD_ATTEMPTS)
+
+    def test_connect_error_while_site_down_does_not_burn_budget(self):
+        """环境不通：连都连不上、站点主域也不可达 → 不是文件的问题，不计
+        额度，等一会儿续传。连败 5 次（超过 3 次无进展额度）后网络恢复
+        → done。此前按普通失败计，3 次「连接被拒」就把文件、帖子烧成
+        FAILED（2026-12-07）。"""
+        state_n = {"n": 0}
+
+        def handler(request):
+            state_n["n"] += 1
+            if state_n["n"] <= 5:
+                raise httpx.ConnectError("[Errno 61] Connection refused")
+            return httpx.Response(200, content=b"hello-world")
+
+        # 主域可达性：第 5 次失败之后网络恢复
+        with mock.patch.object(worker, "_site_reachable",
+                               side_effect=lambda: state_n["n"] >= 5):
+            result, target, _ = self._run_download(handler)
+        self.assertEqual(result[0], "done")
+        self.assertGreaterEqual(state_n["n"], 6)
+        with open(target, "rb") as fh:
+            self.assertEqual(fh.read(), b"hello-world")
+
+    def test_connect_error_while_site_up_still_exhausts_budget(self):
+        """主域可达但文件主机连不上 = 文件的问题：照常 3 次额度 → failed
+        （有界——「环境」分支不会因为它无限等下去）。"""
+        state_n = {"n": 0}
+
+        def handler(request):
+            state_n["n"] += 1
+            raise httpx.ConnectError("[Errno 61] Connection refused")
+
+        with mock.patch.object(worker, "_site_reachable", return_value=True):
+            result, target, _ = self._run_download(handler)
         self.assertEqual(result[0], "failed")
         self.assertEqual(state_n["n"], worker._DOWNLOAD_ATTEMPTS)
 
@@ -931,3 +975,62 @@ class SignedRefreshTest(_WorkerDbTestCase):
         self.assertTrue(ok)
         rows = runtime_db.list_pawchive_files(post["id"])
         self.assertEqual(rows[0]["url"], old, "API 挂了按旧链走，不炸流程")
+
+
+class NetworkGateTest(_WorkerDbTestCase):
+    """网络闸门（2026-12-07）：站点连不上（代理/网络没起来）时不领帖。
+
+    此前照常领取，HEAD 预检与下载全灭，3 次无进展即把文件判 FAILED、帖子
+    判 FAILED——线上 11-22~12-02 因「连接被拒」永久丢了 135 帖（24,044
+    个 404 死链之外的几乎全部）。闸门放在**领取之前**：worker 是多帖并发，
+    放在领到之后会在断网期间不停地「领取→放回→再领取」把任务堆起来。"""
+
+    async def _run_loop(self, reachable, seconds=0.25):
+        spawned = []
+
+        async def fake_spawn(post):
+            spawned.append(post["id"])
+
+        with mock.patch.object(worker, "_site_reachable",
+                               return_value=reachable), \
+             mock.patch.object(config, "PAWCHIVE_WORKER_POLL_SECONDS", 0.02), \
+             mock.patch.object(worker, "_spawn_post", new=fake_spawn):
+            task = asyncio.ensure_future(worker.worker_loop())
+            await asyncio.sleep(seconds)
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        return spawned
+
+    async def test_site_unreachable_does_not_claim_and_notifies(self):
+        worker._NET_STATE.update(ok=True, checked_at=0.0)
+        runtime_db.enqueue_pawchive_posts("patreon", "42", "C", [_post("501")])
+        spawned = await self._run_loop(reachable=False)
+        self.assertEqual(spawned, [], "网络不通时不应领取帖子")
+        self.assertEqual(
+            runtime_db.get_pawchive_post(
+                runtime_db.list_pawchive_posts(limit=5)[0]["id"])["status"],
+            runtime_db.PAW_POST_PENDING)
+        self.assertTrue(any("连不上" in t for t in self._notifies),
+                        self._notifies)
+
+    async def test_site_reachable_claims_and_notifies_recovery(self):
+        # 模拟「上一轮已探测不通并通知过」：notified=True 才会在恢复时发通知
+        worker._NET_STATE.update(ok=False, checked_at=0.0, notified=True)
+        runtime_db.enqueue_pawchive_posts("patreon", "42", "C", [_post("502")])
+        spawned = await self._run_loop(reachable=True)
+        self.assertEqual(len(spawned), 1)
+        self.assertTrue(any("恢复" in t for t in self._notifies),
+                        self._notifies)
+
+    def test_site_reachable_probe(self):
+        """探测 = 与站点主域建 TCP 连接： refused/不可达 → False。"""
+        with mock.patch.object(worker.socket, "create_connection",
+                               side_effect=OSError(61, "Connection refused")):
+            self.assertFalse(worker._site_reachable())
+        with mock.patch.object(worker.socket, "create_connection",
+                               return_value=mock.MagicMock()) as cc:
+            self.assertTrue(worker._site_reachable())
+        self.assertEqual(cc.call_args.args[0], ("pawchive.pw", 443))

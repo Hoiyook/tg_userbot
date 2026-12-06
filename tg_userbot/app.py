@@ -966,7 +966,10 @@ async def new_message_handler(event):
                     await event.reply(res.message, link_preview=False)
                 return
 
-            if decision.kind in ("bili", "x"):
+            # 站点链接统一回执（2026-12-07 补 wnacg/asmr/ehentai）：classify
+            # 认这三类，但这里此前没有分支——裸链接掉到「纯文本 = 转发评论
+            # 标注」，既不下载也不进台账。入口必须跟上 routing._ALL_LINK_TYPES。
+            if decision.kind in ("bili", "x", "wnacg", "asmr", "ehentai"):
                 res = await routing.execute(decision, surface="me")
                 await event.reply(res.message, link_preview=False)
                 return

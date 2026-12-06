@@ -388,6 +388,73 @@ class AppSurfaceIwaraDeliveryTest(unittest.IsolatedAsyncioTestCase):
         spawn.assert_called_once()
 
 
+class AppSurfaceSiteDeliveryTest(unittest.IsolatedAsyncioTestCase):
+    """收藏夹入口：站点链接（bili/x/wnacg/asmr/ehentai）必须分流执行并回帖。
+
+    2026-12-07 审计：classify 三入口都认 wnacg/asmr/ehentai，但收藏夹入口
+    只写了 douyin/种子/iwara/bili/x/tme/台账 分支——这三类裸链接一路落到
+    「纯文本 = 转发评论标注」：既不下载也不进台账，还被记成下个文件的
+    #标注。与 2026-11-08 iwara 漏接是同一类事故（入口没跟上策略表）。
+    """
+
+    CASES = (
+        ("bili", BILI),
+        ("x", X_URL),
+        ("wnacg", "https://www.wnacg.com/photos-index-aid-400952.html"),
+        ("asmr", "https://www.asmr-300.com/work/RJ01207846"),
+        ("ehentai", "https://e-hentai.org/g/4277638/baedd2e998/"),
+    )
+
+    async def asyncSetUp(self):
+        from tg_userbot import app, state
+        self.app = app
+        self.state = state
+        self._old = (state.MY_ID, state.WHITELIST_CHATS)
+        state.MY_ID = 1001
+        state.WHITELIST_CHATS = {}
+
+        msg = mock.MagicMock()
+        msg.id = 501
+        msg.file = None
+        msg.media = None
+        msg.photo = None
+        msg.document = None
+        msg.video = None
+        msg.audio = None
+        msg.grouped_id = None
+        msg.entities = []
+        msg.fwd_from = None
+        self.event = mock.MagicMock()
+        self.event.message = msg
+        self.event.chat_id = state.MY_ID
+        self.event.reply = mock.AsyncMock()
+
+    async def asyncTearDown(self):
+        self.state.MY_ID, self.state.WHITELIST_CHATS = self._old
+
+    async def test_site_links_are_executed_and_replied(self):
+        for kind, url in self.CASES:
+            with self.subTest(kind=kind):
+                self.event.message.message = url
+                self.event.reply.reset_mock()
+                reply = f"ok {kind}"
+                with mock.patch.object(
+                        routing, "execute",
+                        new=mock.AsyncMock(
+                            return_value=routing.RouteResult(
+                                kind=kind, message=reply))) as execute, \
+                        mock.patch.object(
+                            self.app.cleanup, "is_cleanup_message",
+                            return_value=False), \
+                        mock.patch.object(
+                            self.app, "_record_me_label") as label:
+                    await self.app.new_message_handler(self.event)
+                execute.assert_awaited_once()
+                self.event.reply.assert_awaited_once_with(
+                    reply, link_preview=False)
+                label.assert_not_called()
+
+
 class JournalRecordTest(unittest.IsolatedAsyncioTestCase):
     """三入口统一日志：routing.execute 是唯一记录点。"""
 

@@ -23,6 +23,7 @@ import json
 import os
 import re
 import subprocess
+import threading
 import time
 
 from .spawn import spawn
@@ -212,13 +213,34 @@ def shutdown_children():
     return n
 
 
-def run_author(author, url=None, label=None):
+def terminate_children():
+    """/xxx stop 用：terminate 所有在跑的子进程，**不等待**。
+
+    与 shutdown_children 的区别：那是停机路径，可以阻塞等进程退出；这里
+    是命令路径，卡事件循环会让全部下载停摆。_run_proc 自己会等到进程
+    退出后返回，_PROCS 由它清理。返回发出信号的进程数。
+    """
+    n = 0
+    for proc in list(_PROCS):
+        try:
+            proc.terminate()
+            n += 1
+        except Exception:
+            pass
+    if n:
+        logger.info(f"[x] 用户停止：terminate {n} 个下载子进程")
+    return n
+
+
+def run_author(author, url=None, label=None, stop=None):
     """同步拉一个作者/推文（后台 task 的线程体）。返回 (新增文件数, 说明)。
 
     cookie 就绪 → gallery-dl → 认证失败自动刷新 cookie 重试一次。
     进度实时写 _X_RUNNING（done/last_file）——/x 裸命令可查。
     url：推文直链（2026-11-05 分享自动识别）——缺省作者主页；落盘仍按
     作者目录（dest=作者名），state 累计也归作者。
+    stop：threading.Event，/x stop 置位——置位后不再拉起子进程、不重跑
+    （2026-12-07：此前子进程被 terminate 后线程睡几分钟又把它拉起来）。
     """
     global _X_RUNNING
     author = author.lstrip("@").strip()
@@ -232,6 +254,8 @@ def run_author(author, url=None, label=None):
             return 0, f"❌ {msg}"
 
     def _once():
+        if stop is not None and stop.is_set():
+            return 1, "用户停止", ""    # /x stop：不再拉起子进程
         cmd = _gallery_dl_cmd(author, dest, archive, url=url)
 
         def on_line(line):
@@ -261,6 +285,8 @@ def run_author(author, url=None, label=None):
         new_files = [ln for ln in (out or "").splitlines()
                      if ln.startswith(".") and not ln.endswith(("#",))]
         new_total += len(new_files)
+        if stop is not None and stop.is_set():
+            break       # 子进程刚被 /x stop terminate：不重跑
         if code == 0 or attempt >= retry_max:
             break
         delay = min(
@@ -347,12 +373,18 @@ class _XWorker(DomainWorker):
         super().__init__(runtime_db.XN_TASKS, key_field="target")
         self.poll_seconds = 5.0
         self.idle_sleep = 2.0    # 任务间间隔（限速纪律与 gallery-dl 内叠加）
-        self.inner_task = None
-        self._stop_flag = False  # True：取消时标 FAILED 终态（不回队列）
+        # 周期租约回收（租约 900s）：此前只有启动回收——重启若发生在租约内，
+        # 硬杀遗留的 PROCESSING 要等下一次重启才被捡回（2026-12-07）
+        self.recover_seconds = 300.0
 
     def startup_banner(self):
         return ("🐦 x worker 已启动（串行一次一个目标，gallery-dl 限速，"
                 "archive 幂等增量）")
+
+    def stop_children(self):
+        # _PROCS 是 X/Pixiv 共用的（同一个 _run_proc）——串行执行，
+        # 在跑的只可能是本 worker 这一条
+        return terminate_children()
 
     async def process(self, task):
         from . import notify
@@ -376,17 +408,23 @@ class _XWorker(DomainWorker):
         dest_author = m.group(1) if m else key
         _X_RUNNING = {"author": label, "started": time.time(), "done": 0}
         try:
+            # 每条任务自己的停止信号：/x stop 置位后线程体的重试环退出，
+            # 不再拉起 gallery-dl（旧线程晚一步才看到也不影响下一条）
+            self.stop_evt = threading.Event()
             self.inner_task = asyncio.ensure_future(
                 asyncio.to_thread(run_author, dest_author, url=gurl,
-                                  label=label))
+                                  label=label, stop=self.stop_evt))
             try:
                 n, note = await self.inner_task
             except asyncio.CancelledError:
-                # 双取消语义（与 bili 同款）：stop→FAILED 终态；停机→
-                # 框架 release 回 PENDING（重启自动续跑，archive 幂等）
-                if self._stop_flag:
+                # 双取消语义（与 bili 同款）：stop→FAILED 终态后正常返回
+                # （worker 继续消费队列）；停机→上抛，框架 release 回
+                # PENDING（重启自动续跑，archive 幂等）。撞车判定见
+                # _cancel_is_shutdown。
+                if self._stop_flag and not self._cancel_is_shutdown():
                     self.domain.fail(raw, "用户停止", max_attempts=1)
                     self._stop_flag = False
+                    return
                 raise
             except Exception as e:
                 logger.exception(f"[x] 后台执行异常（{label}）")
@@ -436,13 +474,14 @@ def release_inflight():
 
 
 def x_stop():
-    """/x stop：取消在途并标 FAILED 终态（可 retry 重投），队列继续。"""
+    """/x stop：取消在途并标 FAILED 终态（可 retry 重投），worker 继续消费。
+
+    动作收在 SerialTaskWorker.request_user_stop（置停止信号 → terminate
+    子进程 → 取消包装任务）。"""
     if not _X_RUNNING:
         return "ℹ️ 没有 X 下载在跑"
     label = _X_RUNNING.get("author", "?")
-    _WORKER._stop_flag = True
-    if _WORKER.inner_task is not None:
-        _WORKER.inner_task.cancel()
+    _WORKER.request_user_stop()
     left = runtime_db.XN_TASKS.count(status="PENDING")
     return (f"🛑 已停止「{label}」（不再自动重试，/x retry <id> 可重投）；"
             f"队列剩 {left} 条继续自动跑")

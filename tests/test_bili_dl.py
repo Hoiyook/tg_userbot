@@ -740,28 +740,121 @@ class RestartRecoveryTest(_DbTestCase):
         self.assertEqual(runtime_db.BILI_TASKS.get("u2")["status"],
                          "PENDING")
 
-    def test_stop_marks_failed_terminal(self):
-        """/bili stop → 在途标 FAILED（不回队列不打架），队列继续。"""
+    def test_stop_racing_shutdown_still_cancels_worker(self):
+        """stop 与停机取消撞在同一瞬间：必须按停机处理。
+
+        2026-12-07 修 stop 时实测：若把这次取消当「用户停止」吞掉，worker
+        退不出去——进程退不掉，run.sh 30s 后 SIGKILL。在途任务回 PENDING
+        （重启续跑），用户这一次停止少收一次尾，可接受。"""
         runtime_db.BILI_TASKS.enqueue("u2")
-        runtime_db.BILI_TASKS.enqueue("u4")   # 不手动 claim——run 自己领
+
         async def go():
             loop_task = asyncio.ensure_future(bili_dl._WORKER.run())
             await asyncio.sleep(0.25)
-            bili_dl.bili_stop()   # 内部置 _stop_flag + cancel inner
+            bili_dl.bili_stop()
+            loop_task.cancel()          # 同一瞬间停机
+            try:
+                await asyncio.wait_for(loop_task, 3)
+            except asyncio.CancelledError:
+                return "cancelled"
+            except asyncio.TimeoutError:
+                return "hung"
+
+        with mock.patch.object(bili_dl, "run_bili",
+                               side_effect=lambda *a: time.sleep(0.5)), \
+             mock.patch.object(bili_dl, "parse_input",
+                               return_value=("uX", "video", None)):
+            self.assertEqual(asyncio.run(go()), "cancelled")
+        self.assertEqual(runtime_db.BILI_TASKS.get("u2")["status"], "PENDING")
+
+    def test_periodic_lease_recovery_is_enabled(self):
+        """线上 worker 必须开着周期租约回收：硬杀后的幽灵 PROCESSING 靠它捡回。"""
+        self.assertEqual(bili_dl._WORKER.recover_seconds, 300.0)
+
+    def test_expired_lease_is_recovered_without_restart(self):
+        """硬杀遗留的 PROCESSING（租约已过期）由周期回收放回，不必等重启。
+
+        2026-12-07：bili/x/pixiv 此前只在启动时回收一次租约。run.sh 的重启
+        超过 30s 即 SIGKILL，在途任务留在 PROCESSING；若重启发生在 900s
+        租约内，启动回收看不到它过期，这条任务要等到**下一次**重启才被捡回。"""
+        worker = bili_dl._WORKER
+        old = (worker.recover_seconds, worker.poll_seconds, worker.idle_sleep)
+        worker.recover_seconds = 0.05
+        worker.poll_seconds = 0.02
+        worker.idle_sleep = 0.0
+        seen = []
+
+        async def fake_process(task):
+            seen.append(task["url"])
+
+        async def go():
+            with mock.patch.object(worker, "process",
+                                   side_effect=fake_process):
+                loop_task = asyncio.ensure_future(worker.run())
+                await asyncio.sleep(0.15)      # 跑过启动回收（此时队列空）
+                runtime_db.BILI_TASKS.enqueue("u2")
+                # 领取后进程被硬杀：行停在 PROCESSING，无人 release
+                self.assertIsNotNone(runtime_db.BILI_TASKS.claim_next())
+                runtime_db.BILI_TASKS.update("u2", lease_until=1)   # 租约早已过期
+                await asyncio.sleep(0.3)       # 跑过若干轮周期回收
+                loop_task.cancel()
+                try:
+                    await loop_task
+                except asyncio.CancelledError:
+                    pass
+
+        try:
+            asyncio.run(go())
+        finally:
+            worker.recover_seconds, worker.poll_seconds, worker.idle_sleep = old
+        self.assertEqual(seen, ["u2"])
+
+    def test_stop_keeps_worker_alive_and_queue_continues(self):
+        """/bili stop 只结束在途这一条：worker 循环必须活着，下一条照常领取。
+
+        2026-12-07：stop 取消 inner → process 把 CancelledError 原样上抛 →
+        框架按「停机」处理退出 run()，worker 死到下次重启；回执却写
+        「队列剩 N 条继续自动跑」。旧测试自己 loop_task.cancel()，没钉住。
+        """
+        runtime_db.BILI_TASKS.enqueue("u2")
+        runtime_db.BILI_TASKS.enqueue("u4")
+        worker = bili_dl._WORKER
+        old_idle = worker.idle_sleep
+        worker.idle_sleep = 0
+
+        async def go():
+            loop_task = asyncio.ensure_future(worker.run())
+            await asyncio.sleep(0.25)
+            out = bili_dl.bili_stop()
+            await asyncio.sleep(0.6)
+            alive = not loop_task.done()
             loop_task.cancel()
             try:
                 await loop_task
             except asyncio.CancelledError:
                 pass
-        with mock.patch.object(bili_dl, "run_bili",
-                               side_effect=lambda *a: time.sleep(0.5)), \
-             mock.patch.object(bili_dl, "parse_input",
-                               return_value=("uX", "video", None)):
-            asyncio.run(go())
+            return out, alive
+
+        calls = {"n": 0}
+
+        def fake_run(*a, **k):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                time.sleep(0.5)     # 第一条停在途，等 stop 来取消
+            return True, None
+
+        try:
+            with mock.patch.object(bili_dl, "run_bili",
+                                   side_effect=fake_run), \
+                 mock.patch.object(bili_dl, "parse_input",
+                                   return_value=("uX", "video", None)):
+                out, alive = asyncio.run(go())
+        finally:
+            worker.idle_sleep = old_idle
+        self.assertTrue(alive, "stop 之后 worker 循环不应退出")
+        self.assertIn("继续自动跑", out)
         self.assertEqual(runtime_db.BILI_TASKS.get("u2")["status"], "FAILED")
-        # u4 未被领取（claim 只在 process 完成后发生；stop 时仍在 PENDING）
-        self.assertIn(runtime_db.BILI_TASKS.get("u4")["status"],
-                      ("PENDING", "PROCESSING"))
+        self.assertEqual(runtime_db.BILI_TASKS.get("u4")["status"], "DONE")
 
 
 if __name__ == "__main__":

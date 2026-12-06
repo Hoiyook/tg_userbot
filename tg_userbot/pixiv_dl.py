@@ -24,11 +24,12 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 
 from . import config
 from .log import logger
-from .x_dl import GALLERY_DL, _proxy_arg, _run_proc
+from .x_dl import GALLERY_DL, _proxy_arg, _run_proc, terminate_children
 
 PIXIV_ROOT_NAME = "Pixiv"                # DOWNLOAD_DIR 下的子目录名
 ARCHIVE_FILE = "pixiv_archive.txt"       # download-archive（作品ID 去重）
@@ -152,11 +153,13 @@ def _try_reauth():
     return False, f"reauth 未成功：{tail[-120:]}"
 
 
-def run_user(target):
+def run_user(target, stop=None):
     """同步拉一个画师（后台 task 的线程体）。返回 (新增文件数, 说明)。
 
     解析用户名 → gallery-dl → 认证失效自动 reauth 重试一次。
     进度实时写 _PIX_RUNNING（done/last_file）——/pixiv 裸命令可查。
+    stop：threading.Event，/pixiv stop 置位——置位后不再拉起子进程、不
+    重跑（2026-12-07，与 /x stop 同款）。
     """
     user_id, note = resolve_user_id(target)
     if not user_id:
@@ -174,6 +177,8 @@ def run_user(target):
     archive = os.path.join(config.RUNTIME_DIR, ARCHIVE_FILE)
 
     def _once(tok):
+        if stop is not None and stop.is_set():
+            return 1, "用户停止", ""    # /pixiv stop：不再拉起子进程
         cmd = _gallery_dl_cmd(user_id, dest, archive, tok)
 
         def on_line(line):
@@ -211,6 +216,8 @@ def run_user(target):
             if len(seg) >= 2 and seg[-2]:   # 紧邻文件的父目录 = 作者名_ID
                 dir_label = seg[-2]
                 break
+        if stop is not None and stop.is_set():
+            break       # 子进程刚被 /pixiv stop terminate：不重跑
         if code == 0 or attempt >= retry_max:
             break
         delay = min(
@@ -262,12 +269,18 @@ class _PixivWorker(DomainWorker):
         super().__init__(runtime_db.XI_TASKS, key_field="target")
         self.poll_seconds = 5.0
         self.idle_sleep = 2.0
-        self.inner_task = None
-        self._stop_flag = False
+        # 周期租约回收（与 /x 同款，2026-12-07）：硬杀遗留的 PROCESSING
+        # 租约一过期就放回，不必等下次进程重启
+        self.recover_seconds = 300.0
 
     def startup_banner(self):
         return ("🎨 pixiv worker 已启动（串行一次一个画师，限速档，"
                 "archive 幂等增量）")
+
+    def stop_children(self):
+        # _PROCS 是 X/Pixiv 共用的（同一个 _run_proc）——串行执行，
+        # 在跑的只可能是本 worker 这一条
+        return terminate_children()
 
     async def process(self, task):
         from . import notify
@@ -276,15 +289,20 @@ class _PixivWorker(DomainWorker):
         label = str(raw or "").strip()[:40] or "?"
         _PIX_RUNNING = {"target": label, "started": time.time(), "done": 0}
         try:
+            # 每条任务自己的停止信号（与 /x stop 同款）
+            self.stop_evt = threading.Event()
             self.inner_task = asyncio.ensure_future(
-                asyncio.to_thread(run_user, raw))
+                asyncio.to_thread(run_user, raw, self.stop_evt))
             try:
                 n, note = await self.inner_task
             except asyncio.CancelledError:
-                # 双取消语义（与 bili/x 同款）：stop→FAILED；停机→release
-                if self._stop_flag:
+                # 双取消语义（与 bili/x 同款）：stop→FAILED 后正常返回
+                # （worker 继续消费队列）；停机→上抛，框架 release 回 PENDING。
+                # 撞车判定见 _cancel_is_shutdown。
+                if self._stop_flag and not self._cancel_is_shutdown():
                     self.domain.fail(raw, "用户停止", max_attempts=1)
                     self._stop_flag = False
+                    return
                 raise
             except Exception as e:
                 logger.exception(f"[pixiv] 后台执行异常（{label}）")
@@ -334,13 +352,13 @@ def release_inflight():
 
 
 def pixiv_stop():
-    """/pixiv stop：取消在途并标 FAILED 终态（可 retry 重投），队列继续。"""
+    """/pixiv stop：取消在途并标 FAILED 终态（可 retry 重投），worker 继续消费。
+
+    动作收在 SerialTaskWorker.request_user_stop（与 /x stop 同一份实现）。"""
     if not _PIX_RUNNING:
         return "ℹ️ 没有 Pixiv 下载在跑"
     label = _PIX_RUNNING.get("user_id") or _PIX_RUNNING.get("target", "?")
-    _WORKER._stop_flag = True
-    if _WORKER.inner_task is not None:
-        _WORKER.inner_task.cancel()
+    _WORKER.request_user_stop()
     left = runtime_db.XI_TASKS.count(status="PENDING")
     return (f"🛑 已停止「{label}」（不再自动重试，/pixiv retry <id> 可重投）；"
             f"队列剩 {left} 条继续自动跑")

@@ -6,8 +6,10 @@ extract/wnacg/listener/pawchive/cmdq 各复制一份，细节漂移出两类实�
 本框架把协议收进一处，各 worker 只实现域钩子：
 
 - ``claim()``          领一条任务（runtime_db 域访问器），无任务返回 None
-- ``process(task)``    业务处理；**CancelledError 必须上抛**（框架负责
-                       在取消时调 release 放回，再上抛停机）
+- ``process(task)``    业务处理；**停机取消必须上抛**（框架负责在取消时
+                       调 release 放回，再上抛停机）。例外：``request_user_stop``
+                       （/xxx stop）引发的取消——process 落 FAILED 终态后
+                       **正常返回**，worker 继续消费队列（2026-12-07）
 - ``release(task)``    把在途任务放回 PENDING（同步 DB 调用；幂等——
                        process 内部若已放过，这里 rowcount=0 无害）
 - ``recover_startup()``启动恢复过期租约（各自 DB 访问器）
@@ -39,6 +41,12 @@ class SerialTaskWorker:
         self._current = None      # 在途任务（release/状态视图用）
         self._stop = False
         self._extra_tasks = set()   # 附加循环的强引用（§35）
+        # 用户停止单条任务（/xxx stop）的三件套：inner_task 是在途的线程
+        # 包装任务；_stop_flag 置位时 process 收到的取消是「用户停止」而
+        # 非停机；stop_evt 传给线程体，整跑重试环据此退出
+        self.inner_task = None
+        self._stop_flag = False
+        self.stop_evt = None
 
     # ── 子类钩子 ──────────────────────────────────────────
     def claim(self):
@@ -114,6 +122,9 @@ class SerialTaskWorker:
                     # 优雅停机：先放回（幂等）再上抛——这是本框架存在的
                     # 全部理由（E43485：停机后白等租约+恢复扫描 10 分钟）
                     self._safe_release(task)
+                    # 与用户停止撞车时 process 按停机上抛（见
+                    # _cancel_is_shutdown）：停止意图作废，别留给下一条
+                    self._stop_flag = False
                     logger.info(f"{self.name} 停机取消：已放回待处理")
                     raise
                 finally:
@@ -143,6 +154,43 @@ class SerialTaskWorker:
         self._stop = True
         return self._current is not None
 
+    def stop_children(self):
+        """terminate 在跑的子进程（**不阻塞**）。有外部下载器的站点覆写；
+        返回发出信号的进程数。默认无事可做。"""
+        return 0
+
+    def request_user_stop(self):
+        """/xxx stop：只取消在途这一条，worker 继续消费队列。
+
+        顺序有讲究——先给线程侧停止信号（整跑重试环据此退出：否则子进程
+        被杀后线程睡几分钟又把它拉起来），再 terminate 子进程（不阻塞
+        事件循环），最后取消包装任务。process 把「_stop_flag 置位下的
+        取消」落 FAILED 终态后**正常返回**。
+
+        2026-12-07：此前 stop 只做取消，process 把 CancelledError 原样
+        上抛，被框架当成停机 → worker 整个退出，死到下次进程重启；回执里
+        的「队列剩 N 条继续自动跑」是假的，子进程还成了孤儿继续下载。
+        """
+        self._stop_flag = True
+        if self.stop_evt is not None:
+            self.stop_evt.set()
+        self.stop_children()
+        if self.inner_task is not None:
+            self.inner_task.cancel()
+
+    def _cancel_is_shutdown(self):
+        """process 里收到的这次 CancelledError 是不是打给 worker 本身的。
+
+        /xxx stop 取消的是 inner_task，worker 自己的任务没被 cancel
+        （``Task.cancelling()==0``）；停机时外层 cancel 的是 worker 任务
+        本身（``cancelling()>0``）。两者撞在同一瞬间时按停机处理——用户
+        停止少收一次尾无妨，停机取消不能吞：吞了 worker 退不出去，进程
+        退不掉 → run.sh 30s 后 SIGKILL（2026-12-07 修 stop 时实测卡死）。
+        拿不到 cancelling()（Python < 3.11）一律按停机，保守。"""
+        task = asyncio.current_task()
+        cancelling = getattr(task, "cancelling", None)
+        return True if cancelling is None else cancelling() > 0
+
     def release_inflight(self):
         """停机兜底：外层（app.py）在协程取消后再调一次。幂等。"""
         if self._current is None:
@@ -171,6 +219,12 @@ class DomainWorker(SerialTaskWorker):
         return self.domain.release(task[self.key_field])
 
     def recover_startup(self):
+        self.domain.recover_expired()
+
+    def recover_periodic(self):
+        # 周期回收（recover_seconds>0 时由框架调度）：硬杀（run.sh 重启超时
+        # 30s 即 SIGKILL）遗留的 PROCESSING 行，租约一过期就放回 PENDING，
+        # 不必等下次进程重启（2026-12-07）
         self.domain.recover_expired()
 
     def queue_rows(self, limit=12):
