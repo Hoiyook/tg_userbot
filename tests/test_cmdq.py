@@ -115,6 +115,36 @@ class ReplayFlowTest(_DbCase):
         asyncio.run(_setup_and_patch())
         self.addCleanup(lambda: self._h.stop())
 
+    def test_listen_history_is_a_write_command_in_replay(self):
+        """/listen history 是写操作：回放必须拦（2026-12-08 实测事故）。
+
+        这条命令跑一次要翻 288 万条消息。它此前不在写命令名单里，重启时
+        「启动恢复：1 条中断指令回到待执行」把它归位成 PENDING，回放直接
+        重跑——完成过的全量回扫又从头扫了一遍。拦截名单按首词匹配（listen），
+        空格形子命令必须先归一成 listen_history 才认得出。
+        """
+        runtime_db.record_cmd("me", 40, "/listen history @talu3D #LMSK")
+        row = runtime_db.get_cmd_status("me", 40)
+        st = asyncio.run(cmdq.execute_ledger_row(row))
+        self.assertEqual(st, runtime_db.CMD_CONFIRM, "回放必须先拦下")
+        self.assertEqual(self.executed, [], "未确认前不得执行")
+
+    def test_listen_history_confirmed_executes(self):
+        """/cmdq confirm 放行后照常执行（闸门只进也要能出）。"""
+        runtime_db.record_cmd("me", 41, "/listen history @talu3D #LMSK")
+        row = runtime_db.get_cmd_status("me", 41)
+        st = asyncio.run(cmdq.execute_ledger_row(row, confirmed=True))
+        self.assertEqual(st, runtime_db.CMD_SUCCESS)
+        self.assertEqual(self.executed, ["/listen history @talu3D #LMSK"])
+
+    def test_plain_listen_stays_replayable(self):
+        """/listen（只读查看）不是写操作，回放照常执行。"""
+        runtime_db.record_cmd("me", 42, "/listen")
+        row = runtime_db.get_cmd_status("me", 42)
+        st = asyncio.run(cmdq.execute_ledger_row(row))
+        self.assertEqual(st, runtime_db.CMD_SUCCESS)
+        self.assertEqual(self.executed, ["/listen"])
+
     def test_replay_executes_pending_commands(self):
         """回放执行幂等安全命令（查询类）；写操作命令转 CONFIRM 待人工
         （2026-11-22 事故：历史 /pd /retry 被回放重放——pixeldrain 重下、

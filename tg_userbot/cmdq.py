@@ -86,6 +86,9 @@ _REPLAY_WRITE_COMMANDS = {
     "memo_add", "memo_del", "sql", "sqlt", "sqlt_add", "sqlt_del",
     "sh", "restart", "up", "extract", "thread", "dedup",
     "del", "pdclean", "cd2", "listen_interval", "caption_filter",
+    # 2026-12-08：全量历史回扫（288 万条翻页）被重放实测。回放一律人工确认；
+    # 用户主动发的实时命令不走本名单，不受影响。
+    "listen_history",
 }
 
 # 新鲜度豁免（2026-11-27 owner：今早重启间隙发的 /paw_plan 被当历史回放
@@ -287,14 +290,23 @@ async def execute_ledger_row(row, stale_days=None, confirmed=False,
     #     误重放，补执行并如实回执。
     head = cmd_text.strip().split()[0].lstrip("/").split("@")[0].lower() \
         if cmd_text.strip() else ""
+    # 空格形子命令归一（2026-12-08 事故）：名单用下划线形（listen_add /
+    # paw_plan），但回放取的是原文首词。此前 /paw plan、/listen history
+    # 这类「首词只读、子命令写」的命令一律按只读放行——实测一次重启把
+    # 已完成的 /listen history 归位重放，288 万条全量回扫又从头跑了一遍。
+    _parts = cmd_text.strip().lstrip("/").split()
+    sub_head = (f"{_parts[0].split('@')[0].lower()}_{_parts[1].lower()}"
+                if len(_parts) >= 2 else "")
+    write_cmd = head in _REPLAY_WRITE_COMMANDS or \
+        sub_head in _REPLAY_WRITE_COMMANDS
     fresh = (msg_age is not None
              and msg_age <= _REPLAY_FRESH_SECONDS)
-    if head in _REPLAY_WRITE_COMMANDS and not (confirmed or fresh):
+    if write_cmd and not (confirmed or fresh):
         runtime_db.finish_cmd(chat_id, msg_id, runtime_db.CMD_CONFIRM)
         await _mark(chat_id, msg_id, "⏸")
         logger.info(f"📥 回放拦截写操作命令（待 /cmdq 确认）：{cmd_text[:40]}")
         return runtime_db.CMD_CONFIRM
-    if head in _REPLAY_WRITE_COMMANDS and not confirmed:
+    if write_cmd and not confirmed:
         logger.info(f"📥 写指令为刚发出（{msg_age:.0f}s 前），回放补执行："
                     f"{cmd_text[:40]}")
     from . import commands
