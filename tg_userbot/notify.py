@@ -132,9 +132,13 @@ async def replay_failed_once():
                 "重发通知（控制面板）")
             ok = r is not None
         if not ok and state.client is not None:
+            # 补发回落也带零宽标记（2026-12-08）：此前只有实时回落带，
+            # 补发这条路裸发全文——前缀表漏项的通知会被收藏夹 handler
+            # 当成用户评论记进命名标注（下载通知带「原消息：<t.me 链接>」
+            # 还会被当成粘贴分享）。标记让 is_cleanup_message 无条件认程序消息。
             r = await netio.shielded(
                 lambda t=item["text"]: state.client.send_message(
-                    "me", t), NOTIFY_TIMEOUT_SECONDS,
+                    "me", t + ME_FALLBACK_MARK), NOTIFY_TIMEOUT_SECONDS,
                 "重发通知（收藏夹）")
             ok = r is not None
         if ok:

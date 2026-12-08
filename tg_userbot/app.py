@@ -915,6 +915,16 @@ async def new_message_handler(event):
         # （白名单 chat 仅下载媒体）。
         # ========================================================
         if is_me:
+            # 程序通知先排除（2026-12-08 文件名污染事故）：通知正文常带
+            # t.me/站点链接（「📥 开始下载」附「原消息：<链接>」），而链接
+            # 分流排在本判定之前——通知会被当成「用户粘贴的分享」，剩余
+            # 正文记进命名标注槽，随后到达的相册副本全部继承（实测 18 条
+            # 历史记录、9 个文件被塞进整段通知）。带回落零宽标记或命中
+            # 前缀表都在 is_cleanup_message 里，这里统一兜住；带媒体的
+            # 副本它一律返回 False（is_downloadable 优先），不误伤。
+            if cleanup.is_cleanup_message(message):
+                logger.info(f"🧹 程序通知，跳过链接分流：{text[:50]!r}")
+                return
             # 消息自身带媒体时不抢 t.me / iwara：caption 里的链接不构成
             # 下载指令，媒体本身先按附件下载；其余分支与媒体无关照旧分流。
             _allow = routing.SURFACE_ME

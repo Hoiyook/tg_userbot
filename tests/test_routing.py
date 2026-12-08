@@ -455,6 +455,82 @@ class AppSurfaceSiteDeliveryTest(unittest.IsolatedAsyncioTestCase):
                 label.assert_not_called()
 
 
+class AppSurfaceNotificationGuardTest(unittest.IsolatedAsyncioTestCase):
+    """收藏夹入口：程序通知必须先于链接分流排除（2026-12-08 文件名污染）。
+
+    下载通知的正文带「原消息：<t.me 链接>」。链接分流排在 is_cleanup_message
+    之前时，通知会被当成「用户粘贴的 t.me 分享」：剩余正文记进命名标注槽，
+    随后到达的整个相册副本全部继承，文件名被塞进整段通知
+    （实测 18 条历史记录、9 个文件被污染）。
+    """
+
+    NOTICE = (
+        "📥 开始下载\n\n来源：祂录（3D区）\n"
+        "文件：24-10-27 210338 #LMSK 2024.05.16 #玛丽罗斯.jpg\n"
+        "大小：83.37 KB\n原消息：https://t.me/c/1719225045/210338")
+
+    async def asyncSetUp(self):
+        from tg_userbot import app, state
+        self.app = app
+        self.state = state
+        self._old = (state.MY_ID, state.WHITELIST_CHATS)
+        state.MY_ID = 1001
+        state.WHITELIST_CHATS = {}
+
+        msg = mock.MagicMock()
+        msg.id = 501
+        msg.file = None
+        msg.media = None
+        msg.photo = None
+        msg.document = None
+        msg.video = None
+        msg.audio = None
+        msg.grouped_id = None
+        msg.entities = []
+        msg.fwd_from = None
+        self.event = mock.MagicMock()
+        self.event.message = msg
+        self.event.chat_id = state.MY_ID
+        self.event.reply = mock.AsyncMock()
+
+    async def asyncTearDown(self):
+        self.state.MY_ID, self.state.WHITELIST_CHATS = self._old
+
+    async def test_download_notice_with_tme_link_is_not_a_label(self):
+        self.event.message.message = self.NOTICE
+        with mock.patch.object(routing, "execute",
+                               new=mock.AsyncMock()) as execute, \
+                mock.patch.object(self.app, "_record_me_label") as label:
+            await self.app.new_message_handler(self.event)
+        execute.assert_not_awaited()
+        label.assert_not_called()
+
+    async def test_fallback_marked_notice_is_not_a_label(self):
+        """前缀表没收录的文案，靠回落零宽标记兜底（补发路径也带标记）。"""
+        from tg_userbot import config
+        self.event.message.message = (
+            "某条全新的通知文案\n原消息：https://t.me/c/1/2"
+            + config.ME_FALLBACK_MARK)
+        with mock.patch.object(routing, "execute",
+                               new=mock.AsyncMock()) as execute, \
+                mock.patch.object(self.app, "_record_me_label") as label:
+            await self.app.new_message_handler(self.event)
+        execute.assert_not_awaited()
+        label.assert_not_called()
+
+    async def test_real_tme_paste_still_records_label(self):
+        """不能误伤：用户真的粘贴 t.me 链接 + 标注，照旧识别与记标注。"""
+        self.event.message.message = "https://t.me/somechannel/12345 我的标注"
+        with mock.patch.object(self.app, "spawn") as spawn, \
+                mock.patch.object(self.app, "_record_me_label") as label:
+            await self.app.new_message_handler(self.event)
+        spawn.assert_called_once()
+        label.assert_called_once_with("我的标注")
+        # spawn 收的是协程对象：测试不跑它，显式关闭避免告警
+        for c in spawn.call_args_list:
+            c.args[0].close()
+
+
 class JournalRecordTest(unittest.IsolatedAsyncioTestCase):
     """三入口统一日志：routing.execute 是唯一记录点。"""
 
