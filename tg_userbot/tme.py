@@ -66,11 +66,15 @@ def _channel_title(msg):
     return getattr(chat, "title", None) or None
 
 
-async def handle_tme_url(url, fetcher=None, enqueue=None, on_enqueued=None):
+async def handle_tme_url(url, fetcher=None, enqueue=None, on_enqueued=None,
+                         label=None):
     """处理一条 t.me 帖子链接：拉原帖 → 相册展开 → 逐条入队。
 
     on_enqueued(msg)：每条成功入队后回调（App 粘贴历史用它收集
     (chat_id, msg_id) 做状态回查）。
+    label：链接后的剩余文本（``/文件夹路径`` 或命名标注），由 routing 从
+    decision.extra 显式传入——不依赖 5 秒全局标注槽（拉帖慢于窗口时子
+    目录会静默丢失，2026-12-09）。
     返回回执文本（给收藏夹回复 / App 粘贴回执共用）。绝不抛异常——
     任何失败都收口成 ❌ 文案。
     """
@@ -87,11 +91,17 @@ async def handle_tme_url(url, fetcher=None, enqueue=None, on_enqueued=None):
     if enqueue is None:
         async def enqueue(msg):
             from . import app
+            from .app import sanitize_dirname
             # chat_id 传频道自身 id：消息 id 在频道坐标系里，缺省的收藏夹
-            # 坐标会让下载 Worker 回拉时「原消息已被删除」
+            # 坐标会让下载 Worker 回拉时「原消息已被删除」。
+            # source_override 传频道标题（2026-12-09）：t.me 直下此前一律落
+            # downloads/未分类/——来源就是原帖所在频道，标题现成。过目录名
+            # 清洗（/ 是路径分隔、.. 有逃逸风险）；无标题回落原推断。
             await app._enqueue_me(
                 msg, no_label_wait=True,
-                chat_id=getattr(msg, "chat_id", None))
+                chat_id=getattr(msg, "chat_id", None),
+                source_override=sanitize_dirname(_channel_title(msg)),
+                label_override=label)
     try:
         msgs = await fetcher(ref, ids=mid)
     except Exception as e:

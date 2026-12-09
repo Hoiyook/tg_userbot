@@ -10,6 +10,7 @@ import atexit
 import os
 import shutil
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -206,6 +207,59 @@ class SubdirEnqueueTest(unittest.IsolatedAsyncioTestCase):
             await app._enqueue_me(_fake_msg(2))
         self.assertEqual(captured["user_label"], "城市夜景")
         self.assertEqual(captured["subdir"], "wallpapers")
+
+
+class EnqueueMeLabelOverrideTest(unittest.IsolatedAsyncioTestCase):
+    """label_override 显式通道（2026-12-09）：t.me 的目录参数不靠 5 秒槽。
+
+    链接后跟 ``/文件夹路径`` 时，若拉帖耗时超过 ME_LABEL_WINDOW_SECONDS，
+    全局槽里的标注已过期 → 子目录静默丢失。显式通道绕开窗口，且优先于槽。
+    """
+
+    def setUp(self):
+        _reset()
+
+    def tearDown(self):
+        _reset()
+
+    async def test_label_override_beats_expired_slot(self):
+        captured = {}
+
+        async def fake_enqueue(message, chat_id, source_override, **kw):
+            captured.update(kw)
+
+        app._record_me_label("/旧目录")
+        with mock.patch.multiple(
+                "tg_userbot.app",
+                ME_LABEL_GRACE_SECONDS=0,
+                _maybe_album_caption=mock.AsyncMock(return_value=""),
+                enqueue_media=fake_enqueue), \
+                mock.patch.object(app.time, "monotonic",
+                                  return_value=time.monotonic() + 10000):
+            await app._enqueue_me(_fake_msg(3), no_label_wait=True,
+                                  label_override="/新目录")
+        self.assertEqual(captured.get("source_subdir"), "新目录")
+        self.assertIsNone(captured.get("user_label"))
+
+
+    async def test_source_and_subdir_pass_together(self):
+        """频道标题 + 链接后的 /子目录：落盘 downloads/<标题>/<子目录>/。"""
+        captured = {}
+
+        async def fake_enqueue(message, chat_id, source_override, **kw):
+            captured["source"] = source_override
+            captured["subdir"] = kw.get("source_subdir")
+
+        with mock.patch.multiple(
+                "tg_userbot.app",
+                ME_LABEL_GRACE_SECONDS=0,
+                _maybe_album_caption=mock.AsyncMock(return_value=""),
+                enqueue_media=fake_enqueue):
+            await app._enqueue_me(_fake_msg(4), no_label_wait=True,
+                                  source_override="柚子严选",
+                                  label_override="/文件夹路径")
+        self.assertEqual(captured.get("source"), "柚子严选")
+        self.assertEqual(captured.get("subdir"), "文件夹路径")
 
 
 class RegisteredCommandGuardTest(unittest.TestCase):

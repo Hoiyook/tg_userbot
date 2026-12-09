@@ -557,7 +557,7 @@ class JournalRecordTest(unittest.IsolatedAsyncioTestCase):
             chat_id = -1001
             id = 42
 
-        async def fake(url, on_enqueued=None):
+        async def fake(url, on_enqueued=None, label=None):
             on_enqueued(Msg())
             return "📥 已入队"
 

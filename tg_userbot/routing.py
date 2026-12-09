@@ -305,8 +305,9 @@ async def _execute_inner(decision, *, event=None, message=None):
             if cid is not None and mid is not None:
                 pairs.append([cid, mid])
 
-        out = await tme.handle_tme_url(decision.urls[0],
-                                       on_enqueued=_collect)
+        out = await tme.handle_tme_url(
+            decision.urls[0], on_enqueued=_collect,
+            label=decision.extra.get("label") or None)
         return RouteResult(
             kind=kind, message=out or "", urls=decision.urls,
             ref=json.dumps(pairs) if pairs else None,

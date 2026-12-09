@@ -74,6 +74,63 @@ class ExtractTest(unittest.TestCase):
         self.assertEqual(len(tme.extract_tme_post_urls(text)), 2)
 
 
+class DefaultEnqueueSourceTest(unittest.TestCase):
+    """默认 enqueue 把频道标题作为落盘一级目录（2026-12-09）。
+
+    t.me 直下以前落 downloads/未分类/——来源就是频道原帖、标题现成，只是
+    没往下传。标题必须过目录名清洗（/ 会被当路径分隔、.. 有逃逸风险）。
+    """
+
+    def _capture(self, msg):
+        captured = {}
+
+        async def fake_enqueue_me(m, **kwargs):
+            captured.update(kwargs)
+            captured["msg_id"] = m.id
+
+        async def fetcher(ref, ids):
+            return [msg]
+
+        from tg_userbot import app
+        with mock.patch.object(app, "_enqueue_me",
+                               side_effect=fake_enqueue_me):
+            out = run(tme.handle_tme_url("https://t.me/demochan/9862",
+                                         fetcher=fetcher))
+        return captured, out
+
+    def test_channel_title_becomes_source(self):
+        captured, out = self._capture(FakeMsg(9862, title="柚子严选🍐福利夹"))
+        self.assertEqual(captured.get("source_override"), "柚子严选🍐福利夹")
+        self.assertIn("1 个文件", out)
+
+    def test_title_sanitized_for_dirname(self):
+        captured, _ = self._capture(FakeMsg(1, title="A/B..C"))
+        self.assertEqual(captured.get("source_override"), "AB..C")
+        self.assertNotIn("/", captured.get("source_override") or "")
+
+    def test_no_title_passes_none(self):
+        captured, _ = self._capture(FakeMsg(1))
+        self.assertIsNone(captured.get("source_override"))
+
+    def test_label_forwarded_to_enqueue(self):
+        """链接后的 /文件夹路径 走显式通道，不靠 5 秒全局标注槽。"""
+        captured = {}
+
+        async def fake_enqueue_me(m, **kwargs):
+            captured.update(kwargs)
+
+        async def fetcher(ref, ids):
+            return [FakeMsg(1, title="频道")]
+
+        from tg_userbot import app
+        with mock.patch.object(app, "_enqueue_me",
+                               side_effect=fake_enqueue_me):
+            out = run(tme.handle_tme_url("https://t.me/demochan/1",
+                                          fetcher=fetcher,
+                                          label="/文件夹路径"))
+        self.assertEqual(captured.get("label_override"), "/文件夹路径")
+
+
 def run(coro):
     return asyncio.new_event_loop().run_until_complete(coro)
 

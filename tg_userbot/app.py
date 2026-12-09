@@ -1196,7 +1196,8 @@ def _origin_date(origin):
         return None
 
 
-async def _enqueue_me(message, no_label_wait=False, chat_id=None):
+async def _enqueue_me(message, no_label_wait=False, chat_id=None,
+                      source_override=None, label_override=None):
     """Saved Messages 原消息入队：相册无自身文字的成员先继承同组说明再入队。
 
     no_label_wait：启动对账补入队时为 True——跳过尾随评论的宽限等待
@@ -1207,17 +1208,26 @@ async def _enqueue_me(message, no_label_wait=False, chat_id=None):
     的频道原帖必须传频道自身 id——消息 id 在频道坐标系里，落在收藏夹
     坐标系只会「原消息已被删除」。
 
+    source_override：落盘一级目录（2026-12-09 t.me 传频道标题）。显式传入
+    时优先于频道原帖快照的目录名——否则 t.me 直下会落 downloads/未分类/。
+
+    label_override：显式标注/目录（2026-12-09 t.me 的链接后文本）。优先于
+    5 秒全局标注槽——拉帖耗时超过窗口时槽里已过期，目录参数会静默丢失。
+    只有 t.me 这类「入口已经解析出标注」的链路需要传。
+
     手工转发评论（窗口内的待关联标注）一并继承为命名标注——Telegram 把它发成
     「评论 + 紧跟媒体」；一条评论后连续转发的 N 条媒体都拿到同一条标注。
     实测评论事件也可能落在媒体之后（同批更新的事件循环调度顺序不定），故到
     达时无待关联标注就先等一小段宽限（ME_LABEL_GRACE_SECONDS）再取一次，给
     尾随评论一个落地机会；已有标注时不等待、立即继承。
     """
-    user_label = _take_me_label()
-    if user_label is None and ME_LABEL_GRACE_SECONDS > 0 \
-            and not no_label_wait:
-        await asyncio.sleep(ME_LABEL_GRACE_SECONDS)
+    user_label = label_override
+    if user_label is None:
         user_label = _take_me_label()
+        if user_label is None and ME_LABEL_GRACE_SECONDS > 0 \
+                and not no_label_wait:
+            await asyncio.sleep(ME_LABEL_GRACE_SECONDS)
+            user_label = _take_me_label()
     if user_label:
         logger.info(f"🏷 媒体 {message.id} 继承转发评论标注：\"{user_label}\"")
     album_caption = await _maybe_album_caption(message)
@@ -1234,7 +1244,7 @@ async def _enqueue_me(message, no_label_wait=False, chat_id=None):
     await enqueue_media(
         message,
         state.MY_ID if chat_id is None else chat_id,
-        _origin_folder(origin),
+        source_override or _origin_folder(origin),
         album_caption=album_caption,
         user_label=user_label or None,
         parent_date=_origin_date(origin),
