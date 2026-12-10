@@ -11,6 +11,7 @@ import os
 import shutil
 import tempfile
 import time
+import types
 import unittest
 from unittest import mock
 
@@ -22,6 +23,7 @@ atexit.register(shutil.rmtree, _TMP, ignore_errors=True)
 os.environ["TG_SAVE_FOLDER"] = _TMP
 
 from tg_userbot import app
+from tg_userbot import config
 
 
 def _reset():
@@ -104,6 +106,13 @@ class MeLabelGraceTest(unittest.IsolatedAsyncioTestCase):
 
     def tearDown(self):
         _reset()
+
+    def test_grace_window_is_five_seconds(self):
+        """默认宽限 5 秒（2026-12-10 owner：先转发、5 秒内补指令）。
+
+        此前 2 秒——手速慢一点就错过窗口，目录/过滤指令静默失效。
+        """
+        self.assertEqual(config.ME_LABEL_GRACE_SECONDS, 5)
 
     async def test_trailing_comment_within_grace_attaches(self):
         # 媒体先到（此刻无评论）→ 宽限窗口内评论落地 → 应等到并继承
@@ -260,6 +269,100 @@ class EnqueueMeLabelOverrideTest(unittest.IsolatedAsyncioTestCase):
                                   label_override="/文件夹路径")
         self.assertEqual(captured.get("source"), "柚子严选")
         self.assertEqual(captured.get("subdir"), "文件夹路径")
+
+
+class ParseLabelDirectivesTest(unittest.TestCase):
+    """目录 + 扩展名过滤指令解析（2026-12-09）。
+
+    用户输入语法：``[/目录] [-e ext ...] [#标注]``，例如
+    ``/A -e jpg png``（落 A/，跳过 jpg/png）。
+    只在用户输入里解析，原帖 caption 不参与（否则帖子文字里的 -e 会误伤）。
+    """
+
+    def _p(self, text):
+        from tg_userbot.naming import parse_label_directives
+        return parse_label_directives(text)
+
+    def test_dir_with_exclude(self):
+        self.assertEqual(self._p("/A -e jpg png"), ("", "A", [".jpg", ".png"]))
+
+    def test_dir_label_and_exclude(self):
+        self.assertEqual(self._p("/A#x -e jpg"), ("x", "A", [".jpg"]))
+        self.assertEqual(self._p("/A -e jpg #标注"), ("标注", "A", [".jpg"]))
+
+    def test_exclude_without_dir(self):
+        self.assertEqual(self._p("-e jpg png"), ("", None, [".jpg", ".png"]))
+
+    def test_ext_normalized(self):
+        self.assertEqual(self._p("-e .JPG,png"),
+                         ("", None, [".jpg", ".png"]))
+
+    def test_plain_dir_and_text_unchanged(self):
+        self.assertEqual(self._p("/A/B#x"), ("x", "A/B", []))
+        self.assertEqual(self._p("普通文字"), ("普通文字", None, []))
+        self.assertEqual(self._p("/A"), ("", "A", []))
+
+    def test_bare_flag_ignored(self):
+        self.assertEqual(self._p("-e"), ("", None, []))
+        self.assertEqual(self._p("/A -e"), ("", "A", []))
+
+    def test_non_ext_token_stops_list(self):
+        # 不带 # 的词归目录名（与现有 /A 多词语义一致），不是标注
+        self.assertEqual(self._p("/A -e jpg 说明"),
+                         ("", "A 说明", [".jpg"]))
+
+    def test_clear_disables_filter(self):
+        """-e clear 显式关闭过滤，且不产生标注（文件名不被污染）。"""
+        self.assertEqual(self._p("-e clear"), ("", None, []))
+        self.assertEqual(self._p("/A -e clear"), ("", "A", []))
+        self.assertEqual(self._p("-e off"), ("", None, []))
+
+
+class EnqueueMeExtFilterTest(unittest.IsolatedAsyncioTestCase):
+    """_enqueue_me：-e 命中的扩展名直接跳过入队（2026-12-09）。
+
+    转发相册时「只下视频、跳过 jpg/png」靠这条：每个成员独立判断自己的
+    扩展名，被过滤的不产生下载任务。
+    """
+
+    def setUp(self):
+        _reset()
+
+    def tearDown(self):
+        _reset()
+
+    async def _run(self, name, label):
+        calls = []
+
+        async def fake_enqueue(*a, **kw):
+            calls.append(1)
+            return True
+
+        msg = _fake_msg(9)
+        msg.file = types.SimpleNamespace(name=name)
+        msg.photo = None
+        with mock.patch.multiple(
+                "tg_userbot.app",
+                ME_LABEL_GRACE_SECONDS=0,
+                _maybe_album_caption=mock.AsyncMock(return_value=""),
+                enqueue_media=fake_enqueue):
+            ok = await app._enqueue_me(msg, no_label_wait=True,
+                                       label_override=label)
+        return ok, calls
+
+    async def test_excluded_ext_skips(self):
+        ok, calls = await self._run("a.jpg", "/目录 -e jpg png")
+        self.assertEqual(calls, [])
+        self.assertFalse(ok)
+
+    async def test_kept_ext_enqueues(self):
+        ok, calls = await self._run("b.mp4", "/目录 -e jpg png")
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(ok)
+
+    async def test_no_directive_keeps_everything(self):
+        ok, calls = await self._run("a.jpg", "/目录")
+        self.assertEqual(len(calls), 1)
 
 
 class RegisteredCommandGuardTest(unittest.TestCase):

@@ -1228,20 +1228,29 @@ async def _enqueue_me(message, no_label_wait=False, chat_id=None,
                 and not no_label_wait:
             await asyncio.sleep(ME_LABEL_GRACE_SECONDS)
             user_label = _take_me_label()
+    # 目录 + 扩展名过滤指令（2026-12-09）：/目录 -e jpg png。放在取说明
+    # 之前——被过滤的成员不必再发网络请求取相册说明。
+    from .naming import media_member_ext, parse_label_directives
+    user_label, source_subdir, exclude_ext = parse_label_directives(
+        user_label or "")
+    if exclude_ext and media_member_ext(message) in set(exclude_ext):
+        logger.info(
+            f"⏭️ 扩展名过滤跳过入队：{media_member_ext(message)}"
+            f"（指令 {' '.join(exclude_ext)}，消息 {message.id}）")
+        return False
     if user_label:
         logger.info(f"🏷 媒体 {message.id} 继承转发评论标注：\"{user_label}\"")
     album_caption = await _maybe_album_caption(message)
     origin = await resolve_origin_snapshot(message)
-    user_label, source_subdir = split_label_subdir(user_label or "")
     # 启动对账补入队：消息对象上带有重建的目录标注（_reconcile_saved_media）
-    # ——放在 split 之后，避免被空标注覆盖
+    # ——放在解析之后，避免被空标注覆盖
     if not source_subdir and getattr(message, "_reconcile_subdir", None):
         source_subdir = str(getattr(message, "_reconcile_subdir"))
     # 溯源快照：频道原帖的 peer/msg（2026-09-18）——/retry 视图生成
     # t.me 跳转链接，死文件可回原帖重新转发救回
     origin_chat = origin.get("peer_id") if origin else None
     origin_msg = origin.get("channel_post") if origin else None
-    await enqueue_media(
+    return await enqueue_media(
         message,
         state.MY_ID if chat_id is None else chat_id,
         source_override or _origin_folder(origin),
@@ -1554,37 +1563,23 @@ def _is_registered_command(text):
 
 
 def sanitize_dirname(name):
-    """目录名清洗：去掉文件系统非法字符（/ 用作多级分隔符在拆分前已处理，
-    这里清洗单段）。空段返回 None（调用方跳过该段）。"""
-    cleaned = "".join(
-        c for c in str(name or "") if c not in '\\/:*?"<>|'
-    ).strip().rstrip(".")
-    return cleaned or None
+    """目录名清洗——唯一实现在 naming（tme/转发共用）。"""
+    from .naming import sanitize_dirname as _impl
+    return _impl(name)
 
 
 def split_label_subdir(text):
-    """手工转发评论的「目录模式」解析（2026-09-16 用户需求）。
+    """目录模式解析——唯一实现在 naming.split_label_subdir（2026-12-09 收敛）。
 
       /A#标注 → ("标注", "A")     标注照常拼 # 进文件名（过 Caption 清洗）
       /A      → ("", "A")         无标注
       /A/B#x  → ("x", "A/B")      多级子目录
       其他    → (原文, None)      普通评论，原语义（整条拼 #，不覆盖目录）
 
-    返回 (user_label, source_subdir)；subdir=None 表示不覆盖。裸 '/' 或
-    '/#标注'（目录名为空）按普通评论处理，防止文件落原地却丢标注。"""
-    raw = str(text or "").strip()
-    if not raw.startswith("/") or len(raw) < 2:
-        return raw, None
-    body = raw[1:]
-    label = ""
-    if "#" in body:
-        body, _, label = body.partition("#")
-    parts = [sanitize_dirname(p) for p in body.split("/")]
-    parts = [p for p in parts if p]
-    if not parts:
-        return raw, None          # 目录名为空：按普通评论
-    subdir = "/".join(parts)
-    return (label.strip(), subdir) if label else ("", subdir)
+    扩展名过滤指令（-e jpg png）由 naming.parse_label_directives 解析，
+    本函数保持旧签名不受影响。"""
+    from .naming import split_label_subdir as _impl
+    return _impl(text)
 
 
 def _record_me_label(text):

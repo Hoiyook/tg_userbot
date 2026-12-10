@@ -125,30 +125,15 @@ def tag_matches(text: str, tag: str) -> bool:
 
 
 def media_member_ext(m) -> str:
-    """成员扩展名（小写带点）：文档取原始文件名后缀；photo 恒 .jpg；
-    无媒体/无名 → 空串（绝不误滤）。"""
-    try:
-        f = getattr(m, "file", None)
-        name = (getattr(f, "name", None) or "") if f else ""
-        if name:
-            ext = os.path.splitext(name)[1].lower()
-            if ext:
-                return ext
-        if getattr(m, "photo", None):
-            return ".jpg"
-    except Exception:
-        pass
-    return ""
+    """成员扩展名（小写带点）——唯一实现在 naming（tme/转发共用同一判据）。"""
+    from .naming import media_member_ext as _impl
+    return _impl(m)
 
 
 def filter_media_by_ext(media, exclude_exts):
-    """按规则扩展名黑名单滤成员。返回 (保留列表, 丢弃数)。"""
-    exts = {str(e).lower() for e in (exclude_exts or [])}
-    if not exts:
-        return list(media), 0
-    kept = [m for m in media
-            if media_member_ext(m) not in exts]
-    return kept, len(media) - len(kept)
+    """按扩展名黑名单滤成员——唯一实现在 naming。"""
+    from .naming import filter_media_by_ext as _impl
+    return _impl(media, exclude_exts)
 
 
 def matched_tags(text: str, tags) -> set:

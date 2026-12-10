@@ -526,3 +526,108 @@ def compute_url_filename(title, created_at=None, label=None,
         return assemble(_fit_text_parts(label_piece, caption, allowed_text))
     # 标题+标注一点预算都分不到（极罕见）→ 至少保留日期前缀，按预算截
     return _truncate_utf8_bytes(assemble("").rstrip(), max_bytes)
+
+
+# ============================================================
+# 用户输入指令解析（2026-12-09）：目录 + 扩展名过滤
+# ============================================================
+# 用户发链接/转发媒体前的评论里可以带指令：
+#   /目录              → 落 downloads/<来源>/目录/
+#   -e jpg png         → 跳过这些扩展名（不下载）
+#   /目录 -e jpg #标注  → 三者可组合
+# **只在用户输入里解析**：原帖 caption / 相册说明不参与（帖子文字里出现
+# "-e" 会误伤文件）。
+_EXT_TOKEN_RE = re.compile(r"^\.?[A-Za-z0-9]{1,10}$")
+
+
+def sanitize_dirname(name):
+    """目录名清洗：去掉文件系统非法字符（/ 用作多级分隔符在拆分前处理）。"""
+    cleaned = "".join(
+        c for c in str(name or "") if c not in '\\/:*?"<>|'
+    ).strip().rstrip(".")
+    return cleaned or None
+
+
+def split_label_subdir(text):
+    """目录模式解析（2026-09-16 用户需求；不含扩展名过滤，见下）。
+
+      /A#标注 → ("标注", "A")     标注照常拼 # 进文件名（过 Caption 清洗）
+      /A      → ("", "A")         无标注
+      /A/B#x  → ("x", "A/B")      多级子目录
+      其他    → (原文, None)      普通评论，原语义（整条拼 #，不覆盖目录）
+    """
+    label, subdir, _exts = parse_label_directives(text)
+    return label, subdir
+
+
+def parse_label_directives(text):
+    """解析用户输入：``[/目录] [-e ext ...] [#标注]``。
+
+    返回 ``(label, subdir, exclude_exts)``；扩展名归一化成 ``.jpg`` 形态。
+    ``-e`` 只吸收扩展名形态的 token（字母数字，可带点/逗号），遇到其它词
+    或下一个参数即停——普通文字里偶尔出现 "-e" 不会被当成过滤指令。
+    """
+    raw = str(text or "").strip()
+    if not raw:
+        return "", None, []
+    parts = raw.split()
+    exts, kept = [], []
+    i = 0
+    while i < len(parts):
+        if parts[i] == "-e":
+            i += 1
+            # 显式关闭：-e clear / -e off / -e none。让过滤之后的转发恢复
+            # 正常（否则只能干等 5 秒窗口自然过期，或发一条普通文字——
+            # 那会变成文件名的 #标注）。
+            if i < len(parts) and parts[i].lower() in ("clear", "off", "none"):
+                i += 1
+                continue
+            while i < len(parts):
+                tokens = [t for t in parts[i].split(",") if t]
+                if not tokens or not all(_EXT_TOKEN_RE.match(t) for t in tokens):
+                    break
+                exts.extend("." + t.lstrip(".").lower() for t in tokens)
+                i += 1
+            continue
+        kept.append(parts[i])
+        i += 1
+    exts = sorted(set(exts))
+    body = " ".join(kept).strip()
+    if not body.startswith("/") or len(body) < 2:
+        return body, None, exts
+    text_body = body[1:]
+    label = ""
+    if "#" in text_body:
+        text_body, _, label = text_body.partition("#")
+    segs = [p for p in (sanitize_dirname(x) for x in text_body.split("/"))
+            if p]
+    if not segs:
+        return body, None, exts       # 目录名为空：按普通文本
+    subdir = "/".join(segs)
+    return (label.strip() if label else ""), subdir, exts
+
+
+def media_member_ext(m) -> str:
+    """媒体成员的扩展名（小写带点）：文档取原始文件名后缀；photo 恒 .jpg；
+    无媒体/无名 → 空串（绝不误滤）。"""
+    try:
+        f = getattr(m, "file", None)
+        name = (getattr(f, "name", None) or "") if f else ""
+        if name:
+            ext = os.path.splitext(name)[1].lower()
+            if ext:
+                return ext
+        if getattr(m, "photo", None):
+            return ".jpg"
+    except Exception:
+        pass
+    return ""
+
+
+def filter_media_by_ext(media, exclude_exts):
+    """按扩展名黑名单滤成员。返回 (保留列表, 丢弃数)。"""
+    exts = {str(e).lower() for e in (exclude_exts or [])}
+    if not exts:
+        return list(media), 0
+    kept = [m for m in media if media_member_ext(m) not in exts]
+    return kept, len(media) - len(kept)

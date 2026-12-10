@@ -131,6 +131,53 @@ class DefaultEnqueueSourceTest(unittest.TestCase):
         self.assertEqual(captured.get("label_override"), "/文件夹路径")
 
 
+class GroupExtFilterTest(unittest.TestCase):
+    """相册整组按 -e 扩展名过滤（2026-12-09）：只下视频、跳过 jpg。"""
+
+    def _album(self, gid=5):
+        a = FakeMsg(1, grouped_id=gid)
+        a.file = types.SimpleNamespace(name="a.jpg")
+        b = FakeMsg(2, grouped_id=gid)
+        b.file = types.SimpleNamespace(name="b.mp4")
+        c = FakeMsg(3, grouped_id=gid)
+        c.file = types.SimpleNamespace(name="c.png")
+        by_id = {m.id: m for m in (a, b, c)}
+        return by_id
+
+    def _fetcher(self, by_id):
+        async def f(ref, ids):
+            if isinstance(ids, int):
+                return [by_id.get(ids)]
+            return [by_id.get(i) for i in ids]
+        return f
+
+    def test_album_excludes_jpg_png(self):
+        by_id = self._album()
+        enqueued = []
+
+        async def enqueue(m):
+            enqueued.append(m.id)
+
+        out = run(tme.handle_tme_url(
+            "https://t.me/demochan/1", fetcher=self._fetcher(by_id),
+            enqueue=enqueue, label="-e jpg png"))
+        self.assertEqual(enqueued, [2], "只应入队 mp4")
+        self.assertIn("过滤 2", out)
+
+    def test_all_filtered_reports(self):
+        by_id = self._album()
+        enqueued = []
+
+        async def enqueue(m):
+            enqueued.append(m.id)
+
+        out = run(tme.handle_tme_url(
+            "https://t.me/demochan/1", fetcher=self._fetcher(by_id),
+            enqueue=enqueue, label="-e jpg mp4 png"))
+        self.assertEqual(enqueued, [])
+        self.assertIn("全部", out)
+
+
 def run(coro):
     return asyncio.new_event_loop().run_until_complete(coro)
 

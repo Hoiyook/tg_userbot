@@ -133,6 +133,21 @@ async def handle_tme_url(url, fetcher=None, enqueue=None, on_enqueued=None,
         if same:
             group = same
 
+    # 扩展名过滤（2026-12-09）：链接后的 "-e jpg png" 丢弃整组里的这些成员
+    # （只下视频、跳过图片）。只把指令里的扩展名取出来用于组过滤；label
+    # 原样传给入队侧（它还要解析 /目录 与 #标注，不能在这里清掉）。
+    from .naming import filter_media_by_ext, parse_label_directives
+    _clean, _subdir, exclude_ext = parse_label_directives(label or "")
+    dropped = 0
+    if exclude_ext:
+        group, dropped = filter_media_by_ext(group, exclude_ext)
+        if not group:
+            return (f"⏭️ 该帖媒体全部被扩展名过滤"
+                    f"（{' '.join(exclude_ext)}）：{title or ref}")
+        logger.info(
+            f"🧹 t.me 帖 {mid} 扩展名过滤：丢弃 {dropped} 个"
+            f"（{' '.join(exclude_ext)}），保留 {len(group)} 个")
+
     done = 0
     for m in group:
         try:
@@ -150,7 +165,9 @@ async def handle_tme_url(url, fetcher=None, enqueue=None, on_enqueued=None,
         return (f"⚠️ 部分入队（{done}/{len(group)}），其余见日志重发一次即可："
                 f"{title or ref}")
     kind = f"相册 {len(group)} 个文件" if len(group) > 1 else "1 个文件"
-    return f"📥 t.me 帖已入队：{title or ref} · {kind}"
+    suffix = (f"（过滤 {dropped} 个：{' '.join(exclude_ext)}）"
+              if dropped else "")
+    return f"📥 t.me 帖已入队：{title or ref} · {kind}{suffix}"
 
 
 async def backfill_pending(limit=100):
