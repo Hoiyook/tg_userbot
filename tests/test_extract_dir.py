@@ -444,6 +444,89 @@ class RarMultipartTest(unittest.TestCase):
         self.assertTrue(any(c.startswith("-p") and "pw9" in c
                             for c in calls[-1]))
 
+    def test_rar_unrar_continues_after_stdin_error(self):
+        """unrar 无密码那轮报 stdin read error（rc=12）不能就此 break。
+
+        2026-12-10 实测：tries[0]=None 时 unrar 输出
+        「Enter password … Read error in the file stdin」（rc=12），旧的
+        「不含 incorrect password 就 break」把它当不可恢复错误，直接放弃，
+        后面带正确密码的候选根本没试——0.2 秒就判失败。
+        """
+        z = self.root / "加密头2.rar"
+        z.write_bytes(b"rar5-bytes")
+        (self.root / "密码pw12.txt").write_text("pw12", encoding="utf-8")
+        calls = []
+
+        def fake_run(cmd, **kw):
+            calls.append(list(cmd))
+            if "7z" in cmd[0]:
+                class R7:
+                    returncode = 2
+                    stderr = b"ERROR: Unsupported Method : a.mkv"
+                    stdout = b""
+                return R7()
+            if not any(str(a).startswith("-p") for a in cmd):
+                class RN:
+                    returncode = 12
+                    stderr = (b"Enter password (will not be echoed) for x.rar:"
+                              b" Read error in the file stdin")
+                    stdout = b""
+                return RN()
+            d = Path(cmd[-1])
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "a.mkv").write_bytes(b"x" * 10)
+            class RU:
+                returncode = 0
+                stderr = b""
+                stdout = b""
+            return RU()
+
+        with mock.patch.object(extract_dir, "find_7z_tool",
+                               return_value="/opt/homebrew/bin/7z"), \
+             mock.patch.object(extract_dir, "find_unrar_tool",
+                               return_value="/opt/homebrew/bin/unrar"), \
+             mock.patch.object(extract_dir.subprocess, "run", fake_run):
+            action, msg = extract_dir.process_archive(z)
+        self.assertEqual(action, "done", msg)
+        self.assertTrue(any(c.startswith("-p") and "pw12" in c
+                            for c in calls[-1]))
+
+    def test_rar_unrar_partial_crc_still_done(self):
+        """unrar 解出文件但返回非 0（CRC 警告）：按成功处理（2026-12-10）。
+
+        unrar 在个别文件 CRC 错/损坏时返回 3，但其余文件已经正常解出；
+        旧逻辑只认 rc==0，会把这些包判失败并 rmtree 掉刚解出的内容。
+        判据改为「已解出非 0 字节文件即成功」，0 字节框架仍判失败。
+        """
+        z = self.root / "部分损坏.rar"
+        z.write_bytes(b"rar-bytes")
+        (self.root / "密码pw3.txt").write_text("pw3", encoding="utf-8")
+
+        def fake_run(cmd, **kw):
+            if "7z" in cmd[0]:
+                class R7:
+                    returncode = 2
+                    stderr = b"Enter password (will not be echoed)"
+                    stdout = b""
+                return R7()
+            d = Path(cmd[-1])
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "a.mp4").write_bytes(b"x" * 100)
+            class RU:
+                returncode = 3
+                stderr = b"CRC failed for b.mp4"
+                stdout = b""
+            return RU()
+
+        with mock.patch.object(extract_dir, "find_7z_tool",
+                               return_value="/opt/homebrew/bin/7z"), \
+             mock.patch.object(extract_dir, "find_unrar_tool",
+                               return_value="/opt/homebrew/bin/unrar"), \
+             mock.patch.object(extract_dir.subprocess, "run", fake_run):
+            action, msg = extract_dir.process_archive(z)
+        self.assertEqual(action, "done", msg)
+        self.assertTrue((self.root / "部分损坏" / "a.mp4").exists())
+
     def test_rar_unsupported_method_switches_to_unrar(self):
         """7z 全候选报 Unsupported Method（WinRAR7 新格式）→ 自动转
         unrar 同候选链（2026-11-09 Gilberta 实测场景）。"""

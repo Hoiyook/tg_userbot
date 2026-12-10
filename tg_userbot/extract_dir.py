@@ -493,9 +493,20 @@ def process_archive(path, dry: bool = False,
                     pwd_used = pwd
                     break
                 last_err = (r.stderr or r.stdout or b"").decode(
-                    "utf-8", "ignore").strip() or last_err
-                if "incorrect password" not in last_err.lower():
-                    break   # 非密码类错误（损坏等）换候选无意义
+                    "utf-8", "ignore").strip()
+                # 宽容（2026-12-10）：unrar 在个别文件 CRC 错时返回 3，
+                # 但其余文件已正常解出——旧逻辑只认 rc==0，会把它们判失败
+                # 并 rmtree 掉刚解出的内容。有非 0 字节文件即按成功处理；
+                # 密码错误留下的 0 字节框架仍判失败（total_chk 为 0）。
+                n_chk, total_chk = _dir_files_bytes(dest_dir)
+                if n_chk > 0 and total_chk > 0:
+                    pwd_used = pwd
+                    break
+                # 不再按错误文案 break（2026-12-10）：无密码那轮 unrar 报的
+                # 是「Enter password … Read error in the file stdin」
+                # （rc=12），不含 "incorrect password"——旧逻辑据此 break，
+                # 后面带正确密码的候选全被跳过，0.2 秒判失败。候选最多几个，
+                # 全部试完再由最终文案归类成本很低。
         if pwd_used is False:
             # 残骸清理：引擎失败也可能留下 0 字节条目框架（Gilberta
             # 实测），残留会冒充「解压出来了」误导排查
