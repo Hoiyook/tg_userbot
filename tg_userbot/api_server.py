@@ -791,7 +791,24 @@ async def handle_dashboard(request):
                         headers={"Cache-Control": "no-store"})
 
 
-_EXTRACT_STATE = {"running": False, "rounds": [], "last": "", "started": 0}
+_EXTRACT_STATE = {"running": False, "rounds": [], "last": "", "started": 0,
+                  "progress": None}
+
+
+def _extract_progress_text():
+    """运行中的人话进度（2026-12-10）：当前解压哪个包、第几个、已用多久。
+
+    包内百分比拿不到（unrar/7z 是同步 subprocess，没有中途回调），所以
+    只报「当前包 + 序号 + 已用时间」——对 12GB 的单包也比「解压中…」有用。
+    started 用 time.time()，每次轮询现算，天然会走秒。
+    """
+    p = _EXTRACT_STATE.get("progress")
+    if not p:
+        return ""
+    el = max(0, int(time.time() - float(p.get("started") or 0)))
+    return (f"正在解压 {p.get('name', '?')}"
+            f"（{p.get('index', 1)}/{p.get('total', 1)}，"
+            f"已 {el // 60}分{el % 60:02d}秒）")
 
 
 def _extract_run_blocking(target):
@@ -822,10 +839,15 @@ def _extract_run_targets(targets, dry=False):
     try:
         all_lines = []
         total = {"done": 0, "fail": 0, "skip": 0}
-        for t in targets:
+        n = len(targets)
+        for idx, t in enumerate(targets, 1):
             real = _fs_safe(t)
             if real is None:
                 continue
+            # 进度（2026-12-10）：面板轮询 /api/extract/state 时显示当前包
+            _EXTRACT_STATE["progress"] = {
+                "name": os.path.basename(real), "index": idx, "total": n,
+                "started": time.time()}
             try:
                 if os.path.isdir(real):
                     lines, st = extract_dir.extract_directory(
@@ -863,12 +885,18 @@ def _extract_run_targets(targets, dry=False):
         _EXTRACT_STATE["last"] = f"异常: {e}"
     finally:
         _EXTRACT_STATE["running"] = False
+        _EXTRACT_STATE["progress"] = None
 
 
 async def handle_extract_state(request):
     """解压卡：当前状态 + 最近轮次结果。"""
     s = dict(_EXTRACT_STATE)
     s["running"] = bool(_EXTRACT_STATE["running"])
+    if s["running"]:
+        # 运行中把 last 覆盖成实时进度——前端 running 分支本来就显示 d.last
+        txt = _extract_progress_text()
+        if txt:
+            s["last"] = txt
     s["ok"] = True
     return _json(s)
 
