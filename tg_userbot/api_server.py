@@ -915,6 +915,58 @@ def _fs_safe(p):
 _FS_OP = {"running": False, "msg": "", "error": ""}
 
 
+# ── 脚本执行（2026-12-10）────────────────────────────────────
+# 面板是 0.0.0.0 上的 HTTP 服务：把「执行数据盘上任意文件」开成 API，等于
+# 给任何能写数据盘的东西（下载内容、解压产物、CD2 同步）一个后门。可执行区
+# 收死在 DATA_ROOT/script/ 专用目录，realpath 校验防 .. 与符号链接逃逸。
+_FS_EXEC_SUFFIXES = (".sh", ".command")
+_FS_EXEC_TIMEOUT = 300       # 秒；单个维护脚本的硬顶
+_FS_EXEC_OUTPUT_LIMIT = 4000  # 字符；面板回显上限（保尾部）
+
+
+def _fs_exec_dir():
+    return os.path.realpath(os.path.join(config.DATA_ROOT, "script"))
+
+
+def _fs_exec_allowed(path):
+    """路径是否允许执行：在 DATA_ROOT/script 内、后缀 .sh/.command。"""
+    try:
+        real = os.path.realpath(str(path or ""))
+    except OSError:
+        return False
+    base = _fs_exec_dir()
+    if not real.startswith(base + os.sep):
+        return False
+    if not real.lower().endswith(_FS_EXEC_SUFFIXES):
+        return False
+    return os.path.isfile(real)
+
+
+def _fs_exec_blocking(path):
+    """后台线程执行脚本：状态/输出进 _FS_OP（复用文件页的轮询通道）。"""
+    import subprocess
+    name = os.path.basename(path)
+    _FS_OP.update(running=True, msg=f"执行 {name}…", error="", output="")
+    try:
+        r = subprocess.run(
+            ["bash", path], cwd=os.path.dirname(path),
+            capture_output=True, text=True, timeout=_FS_EXEC_TIMEOUT)
+        out = ((r.stdout or "") + (r.stderr or "")).strip()
+        if len(out) > _FS_EXEC_OUTPUT_LIMIT:
+            out = "…（前略）\n" + out[-_FS_EXEC_OUTPUT_LIMIT:]
+        _FS_OP["output"] = out
+        if r.returncode == 0:
+            _FS_OP["msg"] = f"{name} 执行完成（退出码 0）"
+        else:
+            _FS_OP["msg"] = f"{name} 退出码 {r.returncode}（输出见下）"
+    except subprocess.TimeoutExpired:
+        _FS_OP["error"] = f"执行超时（>{_FS_EXEC_TIMEOUT}s），已强杀：{name}"
+    except Exception as e:
+        _FS_OP["error"] = f"{type(e).__name__}: {e}"
+    finally:
+        _FS_OP["running"] = False
+
+
 def _fs_paste_blocking(action, srcs, dest):
     """粘贴执行体（后台线程）：同盘 move=瞬时改名；copy 大文件长任务。"""
     import shutil
@@ -1102,6 +1154,26 @@ async def handle_fs_extract(request):
 
 async def handle_fs_op(request):
     return _json({"ok": True, **_FS_OP})
+
+
+async def handle_fs_exec(request):
+    """文件页「▶ 执行」：只认 DATA_ROOT/script 下的 .sh/.command。"""
+    try:
+        b = await request.json()
+    except Exception:
+        b = {}
+    path = b.get("path") or ""
+    if not _fs_exec_allowed(path):
+        return _json({"ok": False,
+                      "error": "只能执行 script 目录下的 .sh/.command 脚本"},
+                     400)
+    if _FS_OP["running"]:
+        return _json({"ok": False, "error": "上一个文件任务还在跑"}, 409)
+    real = os.path.realpath(path)
+    logger.info(f"🖥 面板执行脚本：{real}")
+    spawn(asyncio.to_thread(_fs_exec_blocking, real), "脚本执行")
+    return _json({"ok": True, "message":
+                  f"已启动：{os.path.basename(real)}（输出看下方状态）"})
 
 
 class _FakeReq:
@@ -2538,6 +2610,7 @@ def make_app() -> web.Application:
         web.post("/api/fs/paste", handle_fs_paste),
         web.post("/api/fs/extract", handle_fs_extract),
         web.get("/api/fs/op", handle_fs_op),
+        web.post("/api/fs/exec", handle_fs_exec),
         web.get("/api/stats", handle_stats),
         web.get("/api/queues", handle_queues),
         web.get("/api/queue_detail", handle_queue_detail),

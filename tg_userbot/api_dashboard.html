@@ -1340,6 +1340,8 @@ function fsRender() {
     '<span class="chips">' +
     (x.name.toLowerCase().match(/\.(zip|rar|7z|tar)$/) ?
       '<span class="chip mini" onclick="fsExtract(' + i + ')">🗜</span>' : "") +
+    (x.name.toLowerCase().match(/\.(sh|command)$/) ?
+      '<span class="chip mini" onclick="fsExec(' + i + ')">▶</span>' : "") +
     '<span class="chip mini" onclick="fsRename(' + i + ')">✎</span>' +
     '<span class="chip mini" onclick="fsDelete(' + i + ')">🗑</span>' +
     '</span></div>').join("");
@@ -1485,9 +1487,25 @@ function fsOpPoll() {
       clearInterval(fsOpTimer); fsOpTimer = null;
       if (d.error) el.textContent = "❌ " + d.error;
       else if (d.msg) el.textContent = "✅ " + d.msg;
+      if (d.output) {
+        await fsModal({title: "执行输出（" + (d.msg || "") + "）",
+                       body: d.output});
+      }
       fsRefresh();
     } catch (e) { /* 静默 */ }
   }, 2000);
+}
+
+async function fsExec(i) {
+  const x = fsItems[i];
+  const p = fsPath.replace(/\/$/, "") + "/" + x.name;
+  if (!await fsModal({title: "执行脚本",
+      body: "执行「" + x.name + "」？\n只有 script 目录下的 .sh/.command 能执行。",
+      okText: "执行"})) return;
+  const d = await api("/api/fs/exec", {method: "POST",
+    body: JSON.stringify({path: p})});
+  if (!d.ok) { await fsModal({title: "❌ 执行失败", body: d.error}); return; }
+  fsOpPoll();
 }
 
 // ── 目录解压卡已移除（2026-11-07）：解压入口统一到 📁 文件页签
