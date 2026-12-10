@@ -395,6 +395,55 @@ class RarMultipartTest(unittest.TestCase):
         self.assertEqual(action, "done")
         ea.assert_called_once()   # 走了 extract_util 回落
 
+    def test_rar_encrypted_headers_switches_to_unrar(self):
+        """7z 报「要密码」（encrypted headers）也转 unrar（2026-12-10）。
+
+        实测包 `RAR 1.5, encrypted headers`：7z 对加密头的输出是
+        `Enter password (will not be echoed)`，不是 Unsupported Method——
+        旧的回退条件只认后者，于是密码候选全试过也不转 unrar，直接判失败；
+        同一个密码 `unrar l` 却完全正常。回退条件放宽为「7z 全败即试 unrar」。
+        """
+        z = self.root / "加密头.rar"
+        z.write_bytes(b"rar5-bytes")
+        (self.root / "密码pw9.txt").write_text("pw9", encoding="utf-8")
+        calls = []
+
+        def fake_run(cmd, **kw):
+            calls.append(list(cmd))
+            if "7z" in cmd[0]:
+                class R7:
+                    returncode = 2
+                    stderr = (b"Enter password (will not be echoed) for "
+                              b"a.mkv")
+                    stdout = b""
+                return R7()
+            if not any(str(a).startswith("-p") for a in cmd):
+                class RP:
+                    returncode = 3
+                    stderr = b"Incorrect password for a.mkv"
+                    stdout = b""
+                return RP()
+            d = Path(cmd[-1])
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "a.mkv").write_bytes(b"x" * 10)
+            class RU:
+                returncode = 0
+                stderr = b""
+                stdout = b""
+            return RU()
+
+        with mock.patch.object(extract_dir, "find_7z_tool",
+                               return_value="/opt/homebrew/bin/7z"), \
+             mock.patch.object(extract_dir, "find_unrar_tool",
+                               return_value="/opt/homebrew/bin/unrar"), \
+             mock.patch.object(extract_dir.subprocess, "run", fake_run):
+            action, msg = extract_dir.process_archive(z)
+        self.assertEqual(action, "done")
+        engines = ["unrar" if "unrar" in c[0] else "7z" for c in calls]
+        self.assertIn("unrar", engines)
+        self.assertTrue(any(c.startswith("-p") and "pw9" in c
+                            for c in calls[-1]))
+
     def test_rar_unsupported_method_switches_to_unrar(self):
         """7z 全候选报 Unsupported Method（WinRAR7 新格式）→ 自动转
         unrar 同候选链（2026-11-09 Gilberta 实测场景）。"""

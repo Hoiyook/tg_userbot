@@ -448,14 +448,9 @@ def process_archive(path, dry: bool = False,
         candidates = password_candidates(path, extra=extra_pwd)
         tries = [None] + candidates   # 先无密码（很多 rar 只是假加密提示）
 
-        # 2026-11-09 Gilberta 实测：WinRAR 7 新格式（RAR5 签名 + 大字典
-        # 新算法）7z 报 Unsupported Method 且留 0 字节框架；官方 unrar
-        # 全格式通吃 → 7z 全候选失败且报 Unsupported Method 时自动转
-        # unrar 再试同一候选链（unrar 未装则在失败文案里指引安装）
         unrar = find_unrar_tool()
-
         last_err = ""
-        pwd_used = False              # False=尚无成功；None=无密码成功（哨兵区分）
+        pwd_used = False              # False=尚无成功；None=无密码成功（哨兵）
         for pwd in tries:
             cmd = [tool, "x", "-y", f"-o{dest_dir}", str(path)]
             if pwd:
@@ -473,8 +468,14 @@ def process_archive(path, dry: bool = False,
                 break
             last_err = (r.stderr or r.stdout or b"").decode(
                 "utf-8", "ignore").strip()
-        if pwd_used is False and unrar and (
-                "unsupported method" in last_err.lower()):
+
+        # 7z 全候选失败 → unrar 同候选链再试（2026-11-09 Gilberta 实测
+        # WinRAR7 新格式报 Unsupported Method；2026-12-10 实测 encrypted
+        # headers 的 rar5 报的是「Enter password」而不是 Unsupported
+        # Method——旧条件只认后者，密码明明正确也不转 unrar，直接判失败。
+        # 现在只要 7z 全败且 unrar 可用就回退：unrar 是 rar 官方引擎，
+        # 兼容性最好；真密码错的包多跑一遍，结果不变。
+        if pwd_used is False and unrar:
             for pwd in tries:
                 cmd = [unrar, "x", "-y", "-o+"]
                 if pwd:
