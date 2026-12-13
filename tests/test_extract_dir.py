@@ -245,6 +245,36 @@ class ParseExtractArgsVariantsTest(unittest.TestCase):
         self.assertTrue(rel.endswith("#tag/sub"))
 
 
+class PasswordCandidatesTest(unittest.TestCase):
+    """密码候选链（2026-12-13）：祖先目录名也要进候选。
+
+    实测 …/26.12/FLYYZ/B/FLYYZ.zip：密码是祖父目录 FLYYZ，而候选链只
+    取了直接父目录 B → 四个候选全错、判失败。资源组常把组名当密码。
+    """
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(dir=_TMP))
+
+    def test_ancestor_dir_names_included(self):
+        d = self.root / "FLYYZ" / "B"
+        d.mkdir(parents=True)
+        z = d / "FLYYZ.zip"
+        z.write_bytes(b"x")
+        cands = extract_dir.password_candidates(z)
+        self.assertIn("B", cands)       # 直接父目录（原有）
+        self.assertIn("FLYYZ", cands)   # 祖父目录（新增）
+        self.assertLess(cands.index("B"), cands.index("FLYYZ"),
+                        "近的目录名优先试")
+
+    def test_no_duplicate_or_root(self):
+        d = self.root / "A" / "A"
+        d.mkdir(parents=True)
+        z = d / "A.zip"
+        z.write_bytes(b"x")
+        cands = extract_dir.password_candidates(z)
+        self.assertEqual(cands.count("A"), 1)
+
+
 class RarMultipartTest(unittest.TestCase):
     """rar 多卷（.partN.rar）+ 7z 优先路（2026-11-05 byqn 实测场景）。
 
@@ -1000,8 +1030,8 @@ class PasswordCandidatesChainTest(unittest.TestCase):
         # 「所在目录名」候选（2026-11-06 c291dGhwbHVz 源）单独断言
         self.assertEqual(cands[:4],
                          ["目录名密码", "Fil3nam3", "zxc", "提示密码"])
-        self.assertEqual(cands[-1],
-                         os.path.basename(str(self.root)))
+        # 目录名候选（2026-11-06 起；2026-12-13 起含祖先目录，父目录仍在）
+        self.assertIn(os.path.basename(str(self.root)), cands)
 
     def test_dedup_preserves_order(self):
         z = self.root / "包#same.zip"
@@ -1009,7 +1039,7 @@ class PasswordCandidatesChainTest(unittest.TestCase):
         (self.root / "密码same.txt").write_text("same", encoding="utf-8")
         cands = extract_dir.password_candidates(str(z), extra="same")
         self.assertEqual(cands[0], "same")
-        self.assertEqual(cands[-1], self.root.name)   # 目录名候选居尾
+        self.assertIn(self.root.name, cands)   # 父目录名在候选里
         self.assertEqual(len(cands), len(set(cands)))  # 全程去重
 
     def test_115x_dir_name_wins_over_others(self):

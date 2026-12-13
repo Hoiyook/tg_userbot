@@ -227,8 +227,12 @@ def password_candidates(archive_path, extra=None) -> list:
     # ⑤ 所在目录名（2026-11-06 c291dGhwbHVz 实测：byqn/MMD 两个大包的
     # 密码都是目录名——来源方打包时用密码当目录名的约定）
     try:
-        _add(os.path.basename(os.path.dirname(
-            os.path.abspath(archive_path))))
+        parent = os.path.abspath(archive_path)
+        for _ in range(2):          # 直接父目录 + 再往上两层
+            parent = os.path.dirname(parent)
+            name = os.path.basename(parent)
+            if name and name != os.sep:
+                _add(name)
     except Exception:
         pass
     return out
