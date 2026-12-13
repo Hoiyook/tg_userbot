@@ -436,9 +436,11 @@ OFFLINE_WATCH_TIMEOUT_SECONDS = 1800
 # 若无需密码则串行解压到同名文件夹，成功后删除压缩包；需密码/失败则原样保留。
 # 串行 = 全局一次只解一个（避免多帖并发解压打爆磁盘）；CD2 会把解压产物一并备份
 # ZIP 安全限制（P1-7，2026-09-28）：文件数/单文件/压缩比，防 zip 炸弹。
-# 取值宽裕：正常设计资源包不会触达
+# 单成员上限 2026-12-13 调 8GB → 32GB：4K 视频单文件 10–20GB 很常见，
+# 8GB 会把正常资源误判成炸弹（实测 11#FLYYZ.zip 单成员 10GB 被拦）。
+# 压缩比（200x）与磁盘余量两道守卫仍在，炸弹特征是高压缩比而非大文件。
 PAWCHIVE_ZIP_MAX_ENTRIES = 20000
-PAWCHIVE_ZIP_MAX_MEMBER_BYTES = 8 * 1024 ** 3
+PAWCHIVE_ZIP_MAX_MEMBER_BYTES = 32 * 1024 ** 3
 PAWCHIVE_ZIP_MAX_RATIO = 200
 
 PAWCHIVE_EXTRACT_ARCHIVES = True
