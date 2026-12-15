@@ -67,6 +67,40 @@ def is_pd_command(cmd_text):
     cmd = str(cmd_text or '').strip().split(' ', 1)[0]
     return cmd in ('/pd', '/pdst', '/pdjobs', '/pdclean')
 
+
+_PD_TAG_RE = re.compile(r'^pd-(?:f-|misc-)?[A-Za-z0-9]+$')
+
+
+def is_pd_tag(text):
+    """裸释放 tag（pd-AbCd1234 / pd-f-i63PDdZL / pd-misc-1a2b3c4d）？
+    2026-12-15 owner：忘了链接时直接发 tag 就能清理云端中转。"""
+    return bool(_PD_TAG_RE.match(str(text or '').strip()))
+
+
+def _tag_or_link(arg):
+    """'pd-f-xxx' → 自身；pixeldrain 链接 → tag_of；认不出 → None。"""
+    s = str(arg or '').strip()
+    if is_pd_tag(s):
+        return s
+    return tag_of(s) or None
+
+
+def clean_reply(arg):
+    """清理云端中转（tag 或链接均可）→ 回执文本（绝不上抛）。
+
+    daemon 侧做真正的 gh release delete；这里只解析目标与措辞。"""
+    tag = _tag_or_link(arg)
+    if not tag:
+        return (f'❌ 认不出 pd tag 或 pixeldrain 链接：{str(arg)[:60]}\n'
+                '用法：/pdclean pd-f-i63PDdZL 或 /pdclean https://pixeldrain.com/l/xxx')
+    try:
+        d = _daemon_api('POST', '/clean', {'tag': tag})
+    except OSError:
+        return _START_HINT
+    if d.get('ok'):
+        return f'🧹 云端中转已清理（{tag}）'
+    return f'清理失败（{tag}）：{d.get("error", "未知")}'
+
 def _fmt_jobs(data):
     jobs = data.get('jobs') or {}
     if not jobs:
@@ -154,10 +188,9 @@ async def command_reply(cmd_text):
             return _fmt_jobs(_daemon_api('GET', '/jobs'))
         if cmd == '/pdclean':
             if not arg:
-                return '用法: /pdclean <链接>（确认本地文件完好后再清）'
-            d = _daemon_api('POST', '/clean', {'link': arg})
-            return ('🧹 云端中转已清理' if d.get('ok')
-                    else f'清理失败: {d.get("error", "未知")}')
+                return ('用法: /pdclean <链接|pd-tag>'
+                        '（确认本地文件完好后再清；忘链接时发 pd-f-xxx 也可）')
+            return clean_reply(arg)
         return f'未知子命令: {cmd}'
     except OSError:
         return _START_HINT
@@ -365,8 +398,10 @@ def api_cancel(link):
 
 
 def api_clean(link):
+    tag = _tag_or_link(link)
     try:
-        d = _daemon_api('POST', '/clean', {'link': link})
+        payload = {'tag': tag} if tag else {'link': link}
+        d = _daemon_api('POST', '/clean', payload)
         d['ok'] = d.get('ok', True)
         return d
     except OSError as e:

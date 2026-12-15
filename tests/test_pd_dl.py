@@ -49,7 +49,51 @@ class TagOfTest(unittest.TestCase):
         self.assertEqual(pd_dl.tag_of('https://example.com/x'), '')
 
 
+class PdTagCleanTest(unittest.TestCase):
+    """裸 tag 清理（2026-12-15）：忘了链接时直接发 pd-f-i63PDdZL 也能清。"""
+
+    def test_is_pd_tag(self):
+        for t in ('pd-f-i63PDdZL', 'pd-AbCd1234', 'pd-misc-1a2b3c4d'):
+            self.assertTrue(pd_dl.is_pd_tag(t), t)
+        for t in ('pd-', 'pd-f-', 'pdx', 'https://pixeldrain.com/l/abc',
+                  'pd-f-abc def', 'hello', '', None):
+            self.assertFalse(pd_dl.is_pd_tag(t), repr(t))
+
+    def test_clean_reply_with_tag(self):
+        with mock.patch.object(pd_dl, '_daemon_api',
+                               return_value={'ok': True}) as m:
+            out = pd_dl.clean_reply('pd-f-i63PDdZL')
+        self.assertIn('已清理', out)
+        self.assertIn('pd-f-i63PDdZL', out)
+        self.assertEqual(m.call_args.args[2], {'tag': 'pd-f-i63PDdZL'})
+
+    def test_clean_reply_with_link(self):
+        with mock.patch.object(pd_dl, '_daemon_api',
+                               return_value={'ok': True}) as m:
+            out = pd_dl.clean_reply('https://pixeldrain.com/l/AbCd1234')
+        self.assertIn('已清理', out)
+        self.assertEqual(m.call_args.args[2], {'tag': 'pd-AbCd1234'})
+
+    def test_clean_reply_unrecognized(self):
+        out = pd_dl.clean_reply('随便什么')
+        self.assertIn('❌', out)
+
+    def test_api_clean_accepts_tag(self):
+        with mock.patch.object(pd_dl, '_daemon_api',
+                               return_value={'ok': True}) as m:
+            d = pd_dl.api_clean('pd-f-i63PDdZL')
+        self.assertTrue(d.get('ok'))
+        self.assertEqual(m.call_args.args[2], {'tag': 'pd-f-i63PDdZL'})
+
+
 class CommandReplyTest(unittest.IsolatedAsyncioTestCase):
+    async def test_pdclean_accepts_bare_tag(self):
+        with mock.patch.object(pd_dl, '_daemon_api',
+                               return_value={'ok': True}) as m:
+            out = await pd_dl.command_reply('/pdclean pd-f-i63PDdZL')
+        self.assertIn('已清理', out)
+        self.assertEqual(m.call_args.args[2], {'tag': 'pd-f-i63PDdZL'})
+
     async def test_start_success(self):
         with mock.patch.object(pd_dl, '_daemon_api',
                                return_value={'status': 'started',

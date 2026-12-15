@@ -908,6 +908,19 @@ async def new_message_handler(event):
             if handled:
                 return
 
+        # 裸 pd tag（pd-f-i63PDdZL 等）→ 清理云端中转（2026-12-15 owner：
+        # 忘了链接时直接发 tag 即可）。在链接分流之前拦——否则会被当成
+        # 普通文字记进命名标注槽。
+        if is_me and pd_dl.is_pd_tag(text):
+            async def _pd_clean_job():
+                out = await asyncio.to_thread(pd_dl.clean_reply, text)
+                try:
+                    await event.reply(out, link_preview=False)
+                except Exception as e:
+                    logger.warning(f"🧹 pd 清理回执失败：{e}")
+            spawn(_pd_clean_job(), "pd 清理")
+            return
+
         # ========================================================
         # 链接分流（单一实现 routing.py）：抖音/IG → 种子 → iwara → B站 →
         # X → t.me → 外链台账。三个文本入口共用同一份识别与参数构造，

@@ -1138,6 +1138,13 @@ async def bot_message_handler(event):
         if await commands.handle_command(event, text):
             return
 
+    # 裸 pd tag（pd-f-i63PDdZL 等）→ 清理云端中转（2026-12-15 owner）
+    from . import pd_dl
+    if pd_dl.is_pd_tag(text):
+        out = await asyncio.to_thread(pd_dl.clean_reply, text)
+        await _send_owner(out, menu.back_home_buttons())
+        return
+
     # .torrent 文件（Document）→ 下载字节转磁力 → 115 离线。
     # 必须排在文本分流**之前**：种子文件常带一条来源页链接的 caption，
     # 先分流会被外链台账/站点识别抢走，文件反而没人处理。
