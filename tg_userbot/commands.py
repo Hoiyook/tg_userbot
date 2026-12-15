@@ -338,7 +338,13 @@ def _schedule_restart(delay=2.0):
     pid = os.getpid()
     helper = (
         f"sleep {delay + 1:.0f}; "
-        f"while kill -0 {pid} 2>/dev/null; do sleep 1; done; "
+        # 2026-12-15 实测：主客户端断连期间优雅停机停在收尾，进程不退出，
+        # helper 无限等 → /restart 永不生效（API 已停、bot 半死）。最多等
+        # 25 秒，超时 SIGKILL 再启动；正常停机 1-2 秒就退出，不受影响。
+        f"i=0; while kill -0 {pid} 2>/dev/null; do "
+        f"i=$((i+1)); "
+        f"if [ \"$i\" -ge 25 ]; then kill -9 {pid} 2>/dev/null; break; fi; "
+        f"sleep 1; done; "
         f"cd '{repo}' && ./run.sh start "
         f">>'{config.RUNTIME_DIR}/restart.log' 2>&1"
     )

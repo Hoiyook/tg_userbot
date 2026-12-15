@@ -2661,6 +2661,8 @@ class RestartCommandTest(unittest.IsolatedAsyncioTestCase):
         script = " ".join(spawned[0])
         self.assertIn("run.sh start", script)
         self.assertIn("kill -0 424242", script)
+        self.assertIn("kill -9 424242", script,
+                      "停机卡住时 helper 必须超时强杀（2026-12-15 实测卡死）")
         self.assertTrue(timers and timers[0][0] == 2.0, "应有 2s 定时 SIGTERM")
 
     async def test_not_triggered_without_command(self):
