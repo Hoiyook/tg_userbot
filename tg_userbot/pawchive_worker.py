@@ -275,11 +275,20 @@ def _is_env_failure(exc):
 # 领取 / 释放
 # ============================================================
 def claim_next_post():
-    """领一条 PENDING 帖子；暂停中 / 无任务 / DB 不可用返回 None。"""
+    """领一条 PENDING 帖子；暂停中 / 无任务 / DB 不可用返回 None。
+
+    暂停作者（paw_paused_authors.json）在 SQL 层排除：其 PENDING 帖保留在库
+    但不再被领取（2026-12-17）。"""
     if _PAUSED:
         return None
     try:
-        post = runtime_db.claim_next_pawchive_post()
+        from . import pawchive
+        paused = pawchive.paused_author_ids()
+    except Exception:
+        paused = set()
+    try:
+        post = runtime_db.claim_next_pawchive_post(
+            exclude_creator_ids=paused or None)
     except runtime_db.DbUnavailable as e:
         logger.error(f"🐾 领取帖子失败（数据库不可用），本轮跳过：{e}")
         return None

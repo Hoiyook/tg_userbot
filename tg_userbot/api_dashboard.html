@@ -970,16 +970,33 @@ function renderPawAuthors(rows) {
     const last = a.last_run ? (a.seeded ? "≈" : "") + esc(a.last_run) : "—";
     const latest = a.latest_post ? esc(String(a.latest_post).slice(5)) : "—";
     const safeId = String(a.id).replace(/[^0-9A-Za-z_-]/g, "");
+    const pauseBtn = a.paused
+      ? '<button class="mini" onclick="pawAuthorOp(\'paw_author_resume\',\'' + safeId + '\')">▶ 恢复</button>'
+      : '<button class="mini" onclick="pawAuthorOp(\'paw_author_pause\',\'' + safeId + '\')">⏸ 暂停</button>';
+    const cancelBtn = '<button class="mini" onclick="pawAuthorOp(\'paw_cancel_queue\',\'' + safeId + '\')">🗑 取消排队</button>';
     return '<div class="ptab">' +
       '<div class="nm wrap">' + esc(a.name) +
+        (a.paused ? ' <span class="tag">⏸ 已暂停</span>' : "") +
         (a.next ? ' <span class="tag t-run">下一批</span>' : "") + '</div>' +
       '<div class="cell">' + last + '</div>' +
       '<div class="cell">' + latest + '</div>' +
-      '<div><button class="mini" onclick="runPawAuthor(\'' + safeId +
-        '\')">执行</button></div>' +
+      '<div style="display:flex;gap:4px;flex-wrap:wrap">' +
+        '<button class="mini" onclick="runPawAuthor(\'' + safeId +
+        '\')">执行</button>' + pauseBtn + cancelBtn + '</div>' +
     '</div>';
   }).join("");
   return head + body;
+}
+
+async function pawAuthorOp(op, id) {
+  if (op === 'paw_cancel_queue' &&
+      !confirm('取消该作者排队中的所有帖？（标 CANCELLED，不再下载）')) return;
+  try {
+    const d = await api("/api/action/" + op, {method:"POST",
+      body: JSON.stringify({id: id})});
+    showResult(!!d.ok, d.message || d.error || "");
+    loadPawBackfill();
+  } catch (e) { showResult(false, String(e)); }
 }
 
 async function runPawAuthor(id) {

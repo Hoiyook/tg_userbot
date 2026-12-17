@@ -90,6 +90,9 @@ PAW_POST_FAILED = "FAILED"
 # ARCHIVED 让 PENDING/MANUAL 的真实待办更清晰；post_id 仍占唯一索引，
 # 后续扫描自然去重不会复活。
 PAW_POST_ARCHIVED = "ARCHIVED"
+# 用户取消排队（2026-12-17）：误操作扫描后清掉该作者的 PENDING 帖——
+# 不再被领取、不参与统计的待办；与暂停作者（paused_author_ids）互补。
+PAW_POST_CANCELLED = "CANCELLED"
 PAW_POST_TERMINAL = (PAW_POST_COMPLETED, PAW_POST_MANUAL, PAW_POST_FAILED)
 
 # 站点侧死链的失败标记前缀（worker 写入，retry 重投时据此跳过——死链
@@ -1345,25 +1348,29 @@ def find_pawchive_posts_by_post_id(post_id):
     return [_row_to_pawchive_post(r) for r in rows]
 
 
-def claim_next_pawchive_post(now=None, lease_seconds=None):
+def claim_next_pawchive_post(now=None, lease_seconds=None,
+                             exclude_creator_ids=None):
     """领一条 PENDING 帖子 → PROCESSING + 租约；没有则返回 None。
 
     短事务：只选一条 + 改状态，网络/Chrome 调用绝不能进来。
     attempts 口径与 listener 一致 = 被领取执行的次数。
-    """
+    exclude_creator_ids：暂停作者集合（pawchive.paused_author_ids()）——
+    在 SQL 层排除，避免「领到→放回→再领到」的死循环（2026-12-17）。"""
     now = _now(now)
     if lease_seconds is None:
         lease_seconds = int(config.PAWCHIVE_LEASE_SECONDS)
     lease_until = now + max(60, int(lease_seconds))
+    excl = [str(x) for x in (exclude_creator_ids or ()) if str(x or "")]
 
     def do(conn):
-        row = _execute(
-            conn,
-            "SELECT id FROM pawchive_posts WHERE status=? "
-            "AND (next_retry_at IS NULL OR next_retry_at<=?) "
-            "ORDER BY id LIMIT 1",
-            (PAW_POST_PENDING, now),
-        ).fetchone()
+        sql = ("SELECT id FROM pawchive_posts WHERE status=? "
+               "AND (next_retry_at IS NULL OR next_retry_at<=?) ")
+        params = [PAW_POST_PENDING, now]
+        if excl:
+            sql += "AND creator_id NOT IN (%s) " % ",".join("?" * len(excl))
+            params += excl
+        sql += "ORDER BY id LIMIT 1"
+        row = _execute(conn, sql, tuple(params)).fetchone()
         if row is None:
             return None
         # 带状态条件的 UPDATE：并发领取时输家 rowcount=0，绝不双跑。
@@ -1387,6 +1394,40 @@ def claim_next_pawchive_post(now=None, lease_seconds=None):
         f"{post['post_id']}（第 {post['attempts']} 次尝试）"
     )
     return post
+
+
+def cancel_pawchive_pending_posts(creator_id, now=None):
+    """把某作者 PENDING 帖标 CANCELLED（用户取消排队）。返回取消条数。
+
+    只动 PENDING：PROCESSING（在途）与终态不动。帖仍在库里（作者仍算
+    「已扫」），但不再被领取、不再出现在待办统计。"""
+    now = _now(now)
+
+    def do(conn):
+        cur = _execute(
+            conn,
+            "UPDATE pawchive_posts SET status=?, last_error=?, completed_at=? "
+            "WHERE status=? AND creator_id=?",
+            (PAW_POST_CANCELLED, "用户取消排队", now,
+             PAW_POST_PENDING, str(creator_id)),
+        )
+        return cur.rowcount
+
+    return _write(do, "取消 Pawchive 排队帖")
+
+
+def count_pawchive_pending_for_creator(creator_id):
+    """某作者当前 PENDING 帖数（暂停/取消回执用）。"""
+    def do(conn):
+        row = _execute(
+            conn,
+            "SELECT COUNT(*) n FROM pawchive_posts WHERE status=? "
+            "AND creator_id=?",
+            (PAW_POST_PENDING, str(creator_id)),
+        ).fetchone()
+        return int(row["n"]) if row else 0
+
+    return _read(do, "统计 Pawchive 作者待办")
 
 
 def renew_pawchive_lease(post_row, lease_seconds=None, now=None):

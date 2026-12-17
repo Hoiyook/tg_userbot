@@ -99,6 +99,9 @@ ACTION_WHITELIST = {
     "paw_resume": "Pawchive 恢复下载 worker",
     "paw_status": "Pawchive 状态视图",
     "pawb_run": "把作者提到回填第一顺位并立即唤醒（body: {\"id\": 作者id或名字}）",
+    "paw_author_pause": "暂停某作者的扫描与排队领取（body: {\"id\": 作者id}）",
+    "paw_author_resume": "恢复某作者（body: {\"id\": 作者id}）",
+    "paw_cancel_queue": "取消某作者排队中的帖（body: {\"id\": 作者id}）",
     "pawq_top": "待扫描队列条目置顶（body: {\"pos\": 位次} 或 {\"name\": …}）",
     "pawq_del": "待扫描队列移除条目（body: {\"pos\": 位次} 或 {\"name\": …}）",
     "bili_status": "B站 下载状态视图",
@@ -1491,6 +1494,21 @@ async def handle_action(request):
             ok, msg = pawchive.promote_to_front(key)
             return _json({"ok": bool(ok), "routed": "pawb_run",
                           "message": msg}, 200 if ok else 404)
+        if name in ("paw_author_pause", "paw_author_resume",
+                    "paw_cancel_queue"):
+            # 面板作者行按钮（2026-12-17）：暂停/恢复作者、取消其排队帖
+            from . import pawchive
+            key = str(body.get("id") or body.get("creator")
+                      or body.get("arg") or "").strip()
+            if not key:
+                return _json({"ok": False, "error": "缺少作者 id"}, 400)
+            fn = {"paw_author_pause": pawchive.pause_author_reply,
+                  "paw_author_resume": pawchive.resume_author_reply,
+                  "paw_cancel_queue": pawchive.cancel_queue_reply}[name]
+            msg = fn(key)
+            ok = "❌" not in msg
+            return _json({"ok": ok, "routed": name, "message": msg},
+                         200 if ok else 404)
         if name == "bili_status":
             from . import bili_dl
             return _json({"ok": True, "routed": "bili_status",

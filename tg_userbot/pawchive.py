@@ -519,6 +519,10 @@ async def backfill_author(name, months=None):
         return (f"{TEXT_PREFIX}\n⚠️ 「{name_part}」名下有 {len(by_id)} 个"
                 f"创作者（共 {len(rows)} 帖），请定向回填：\n{breakdown}\n"
                 "用法：/paw_backfill 名字#id 或 /paw_backfill 数字id")
+    only_cid = str(next(iter(by_id)))
+    if only_cid in paused_author_ids():
+        return (f"{TEXT_PREFIX}\n⏸ 作者「{rows[0]['creator_name']}」#{only_cid} "
+                "已暂停扫描/排队（/paw resume_author 恢复后再回填）")
     scope_txt = f"最近 {months} 个月" if months else "全部存量"
     state.PAW_SCAN_RUNNING = f"回填 {rows[0]['creator_name']}（{scope_txt}）"
     state.PAW_SCAN_PROGRESS = {
@@ -1283,6 +1287,162 @@ def list_scanned_creators():
         return []
 
 
+# ============================================================
+# 作者级暂停 / 取消排队（2026-12-17 owner）
+# ============================================================
+# 暂停：该作者的 PENDING 帖不再被 worker 领取（SQL 排除）、回填轮巡跳过；
+# 恢复后自动继续。取消排队：把某作者 PENDING 帖标 CANCELLED（误扫清理）。
+def _paused_authors_path():
+    return os.path.join(config.RUNTIME_DIR, "paw_paused_authors.json")
+
+
+def load_paused_authors():
+    """{creator_id: {"name": str, "at": float}}；坏文件按空处理。"""
+    try:
+        with open(_paused_authors_path(), encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_paused_authors(data):
+    path = _paused_authors_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, path)
+
+
+def paused_author_ids():
+    """已暂停的 creator_id 集合（worker 领取 / 回填过滤共用）。"""
+    return set(load_paused_authors().keys())
+
+
+def _find_scanned_author(ref):
+    """按 名字#id / 纯 id / 名字（精确→包含）在已扫作者里定位。
+
+    返回 (hit, error_text)；多命中/未命中 hit=None 且 error_text 给候选。"""
+    creators = list_scanned_creators()
+    raw = str(ref or "").strip()
+    if not raw:
+        return None, "请给作者名（或 名字#id / 数字id）"
+    # 先按 creator_id 精确匹配（数字 id 或短 id 都直接命中）
+    hit = next((c for c in creators
+                if str(c.get("creator_id")) == raw), None)
+    if hit:
+        return hit, ""
+    name_part, id_part = parse_creator_ref(ref)
+    if id_part:
+        hit = next((c for c in creators
+                    if str(c.get("creator_id")) == str(id_part)), None)
+        if hit:
+            return hit, ""
+        return None, f"已扫作者里没有 id={id_part}（先 /paw plan）"
+    q = (name_part or "").strip().lower()
+    if not q:
+        return None, "请给作者名（或 名字#id / 数字id）"
+    exact = [c for c in creators
+             if (c.get("creator_name") or "").strip().lower() == q]
+    if len(exact) == 1:
+        return exact[0], ""
+    if len(exact) > 1:
+        opts = "\n".join(f"  · {c['creator_name']}#{c['creator_id']}"
+                         for c in exact[:8])
+        return None, f"「{ref}」有 {len(exact)} 个同名作者，请用 名字#id：\n{opts}"
+    fuzzy = [c for c in creators
+             if q in (c.get("creator_name") or "").lower()]
+    if len(fuzzy) == 1:
+        return fuzzy[0], ""
+    if len(fuzzy) > 1:
+        opts = "\n".join(f"  · {c['creator_name']}#{c['creator_id']}"
+                         for c in fuzzy[:8])
+        return None, (f"「{ref}」匹配到 {len(fuzzy)} 个作者，"
+                      f"请写全名或 名字#id：\n{opts}")
+    return None, f"已扫作者里没有「{ref}」（先 /paw plan）"
+
+
+def pause_author_reply(ref):
+    """/paw pause_author <作者>：暂停扫描 + 排队领取（保留 PENDING）。"""
+    if not str(ref or "").strip():
+        return f"{TEXT_PREFIX} 用法：/paw pause_author <作者名|名字#id|数字id>"
+    hit, err = _find_scanned_author(ref)
+    if not hit:
+        return f"{TEXT_PREFIX} ❌ {err}"
+    cid = str(hit["creator_id"])
+    data = load_paused_authors()
+    data[cid] = {"name": hit.get("creator_name") or "", "at": time.time()}
+    save_paused_authors(data)
+    try:
+        n = runtime_db.count_pawchive_pending_for_creator(cid)
+    except Exception:
+        n = 0
+    name = hit.get("creator_name") or cid
+    return (f"{TEXT_PREFIX} ⏸ 已暂停作者「{name}」#{cid}\n"
+            f"· 不再领取其排队中的 {n} 帖（保留在库，恢复后继续）\n"
+            f"· 回填轮巡跳过该作者；在途的下载会跑完\n"
+            f"恢复：/paw resume_author {name}#{cid}")
+
+
+def resume_author_reply(ref):
+    """/paw resume_author <作者>：取消暂停（下轮领取/回填自动恢复）。"""
+    if not str(ref or "").strip():
+        return f"{TEXT_PREFIX} 用法：/paw resume_author <作者名|名字#id|数字id>"
+    data = load_paused_authors()
+    hit, err = _find_scanned_author(ref)
+    cid = str(hit["creator_id"]) if hit else None
+    if cid is None:
+        # 作者已不在已扫列表：尝试按 id 直接恢复
+        _, id_part = parse_creator_ref(ref)
+        if id_part and str(id_part) in data:
+            cid = str(id_part)
+            hit = {"creator_name": (data[cid] or {}).get("name") or cid}
+        else:
+            return f"{TEXT_PREFIX} ❌ {err}"
+    if cid not in data:
+        name = hit.get("creator_name") or cid
+        return f"{TEXT_PREFIX} ℹ️ 该作者本就未暂停：{name}#{cid}"
+    data.pop(cid, None)
+    save_paused_authors(data)
+    name = hit.get("creator_name") or cid
+    return (f"{TEXT_PREFIX} ▶ 已恢复作者「{name}」#{cid}"
+            "（排队帖继续领取、回填轮巡恢复）")
+
+
+def paused_authors_text():
+    """/paw paused：当前已暂停作者列表。"""
+    data = load_paused_authors()
+    if not data:
+        return f"{TEXT_PREFIX}\n▶ 当前没有已暂停的作者"
+    lines = [f"{TEXT_PREFIX} ⏸ 已暂停作者（{len(data)}）："]
+    for cid, rec in sorted(data.items(),
+                           key=lambda kv: float((kv[1] or {}).get("at") or 0)):
+        cf = time.strftime("%m-%d %H:%M",
+                           time.localtime(float((rec or {}).get("at") or 0)))
+        lines.append(f"  · {(rec or {}).get('name', '?')}#{cid}（暂停于 {cf}）")
+    lines.append("恢复：/paw resume_author <作者名|名字#id|id>")
+    return "\n".join(lines)
+
+
+def cancel_queue_reply(ref):
+    """/paw cancel_queue <作者>：把该作者 PENDING 帖标 CANCELLED（误扫清理）。"""
+    if not str(ref or "").strip():
+        return f"{TEXT_PREFIX} 用法：/paw cancel_queue <作者名|名字#id|数字id>"
+    hit, err = _find_scanned_author(ref)
+    if not hit:
+        return f"{TEXT_PREFIX} ❌ {err}"
+    cid = str(hit["creator_id"])
+    try:
+        n = runtime_db.cancel_pawchive_pending_posts(cid)
+    except runtime_db.DbUnavailable as e:
+        return f"{TEXT_PREFIX} ❌ Runtime DB 不可用：{e}"
+    name = hit.get("creator_name") or cid
+    tail = "" if n else "\n（该作者当前没有排队中的帖）"
+    return (f"{TEXT_PREFIX} 🗑 已取消「{name}」#{cid} 的 {n} 条排队帖"
+            f"（标记 CANCELLED，不再下载；在途的不受影响）{tail}")
+
+
 # 回填执行历史（2026-11-02）：每轮结束追加一条 JSONL（单行 append 纪律，
 # 读时裁剪）。字段：ts/author_count/summary/cursor——app「回填执行情况」
 # 与 /paw schedule 的姊妹视图。
@@ -1365,6 +1525,7 @@ def backfill_status_overview() -> dict:
     # 作者表格（2026-11-27）：全部作者 × 上次执行成功 × 最新帖子 ×
     # 距下一批的位次（pos=0 即下一批；面板按 pos 升序展示）
     last_map = _seed_author_last(creators)
+    paused_ids = paused_author_ids()
     authors = []
     for i, c in enumerate(creators):
         cid = str(c.get("creator_id") or "")
@@ -1381,6 +1542,7 @@ def backfill_status_overview() -> dict:
             "seeded": bool(rec.get("seeded")),
             "pos": pos,
             "next": pos < per,
+            "paused": cid in paused_ids,
         })
     authors.sort(key=lambda a: a["pos"])
     # 当前执行（2026-11-27 owner：面板去掉「执行计划」文本，改实时列表）
@@ -1424,12 +1586,20 @@ async def backfill_round(start_index=0):
     creators = list_scanned_creators()
     if not creators:
         return 0, "没有已扫作者"
+    total = len(creators)
+    paused = paused_author_ids()
     todo = []
-    idx = start_index % len(creators)
-    for _ in range(min(PAWB_MAX_AUTHORS_PER_ROUND, len(creators))):
+    skipped = 0
+    idx = start_index % total
+    examined = 0
+    while len(todo) < PAWB_MAX_AUTHORS_PER_ROUND and examined < total:
         c = creators[idx]
+        idx = (idx + 1) % total
+        examined += 1
+        if str(c.get("creator_id")) in paused:
+            skipped += 1          # 暂停作者：跳过（游标越过，不占本轮名额）
+            continue
         todo.append(c)
-        idx = (idx + 1) % len(creators)
     done = 0
     summaries = []
     for c in todo:
@@ -1451,7 +1621,7 @@ async def backfill_round(start_index=0):
         if "开始回填" in out and state.PAW_SCAN_RUNNING is not None:
             await _wait_run_done()
         await asyncio.sleep(10)   # 作者间隔
-    next_cursor = (start_index + done) % max(len(creators), 1)
+    next_cursor = (start_index + done + skipped) % max(total, 1)
     return done, "\n".join(summaries), next_cursor
 
 
@@ -1487,11 +1657,13 @@ def backfill_schedule_text():
         eta = started + wake_idx * wake_h * 3600
         rows.append((eta, c, i == 0))
     rows.sort(key=lambda r: r[0])
+    paused_ids = paused_author_ids()
     for eta, c, is_next in rows[:20]:
         when = time.strftime("%m-%d %H:%M", time.localtime(eta))
         delta_h = (eta - now) / 3600
         mark = "⏭ 下一批" if is_next else ("🕒 已逾期" if eta < now else "　")
-        lines.append(f"{mark} {when}（{delta_h:+.0f}h）　"
+        pmark = "⏸ 已暂停 " if str(c.get("creator_id")) in paused_ids else ""
+        lines.append(f"{mark} {when}（{delta_h:+.0f}h）　{pmark}"
                      f"{c['creator_name'][:24]}（{c['posts']} 帖）")
     if len(rows) > 20:
         lines.append(f"… 另 {len(rows) - 20} 个作者按序轮转（每 {wake_h}h "
@@ -1589,6 +1761,8 @@ async def _backfill_priority_one(item):
     if hit is None:
         # 作者已不在池子（被清理）：消费掉不重试，如实记一笔
         return 1, f"⚠️ 优先作者已不在池子里：{item.get('name') or cid}"
+    if cid in paused_author_ids():
+        return 1, f"⏸ 作者已暂停，跳过插队：{hit.get('creator_name') or cid}"
     if state.PAW_SCAN_RUNNING is not None:
         q = _load_priority()
         q.insert(0, item)
@@ -3430,7 +3604,9 @@ def parse_paw_command(text):
     # 2026-09-25 指令重构：/paw_plan（标准）与 /paw plan（兼容）两种头
     head_l = head.lstrip("_").lower()
     if head_l in ("help", "status", "plan", "search", "retry", "pause",
-                  "resume", "manual", "done", "archive", "att", "post",
+                  "resume", "pause_author", "resume_author", "paused",
+                  "cancel_queue",
+                  "manual", "done", "archive", "att", "post",
                  "schedule",
                   "cookie", "csv", "find", "pr", "since", "fail",
                   "progress", "backfill", "notify", "offline"):
@@ -3453,6 +3629,18 @@ async def command_reply(event, cmd_text):
         return
     if action == "resume":
         await event.reply(resume_reply(), link_preview=False)
+        return
+    if action == "pause_author":
+        await event.reply(pause_author_reply(arg), link_preview=False)
+        return
+    if action == "resume_author":
+        await event.reply(resume_author_reply(arg), link_preview=False)
+        return
+    if action == "paused":
+        await event.reply(paused_authors_text(), link_preview=False)
+        return
+    if action == "cancel_queue":
+        await event.reply(cancel_queue_reply(arg), link_preview=False)
         return
     if action == "manual":
         if (arg or "").strip().lower() == "export":
