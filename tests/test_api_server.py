@@ -2277,6 +2277,29 @@ class QueuesProblemsTest(unittest.IsolatedAsyncioTestCase):
         finally:
             _state.QUEUE["retry"].remove(rec)
 
+    async def test_problems_media_retry_hint_has_index_and_retry_del(self):
+        """媒体队列 retry 条目的处置按钮带正确序号（2026-12-17）。
+
+        旧 hint「/retry 或 /queue del」：没有序号、还指向 /queue del（那是
+        tasks 的序号，不是 retry 榜的）；前端当一个 chip 直接执行整串 →
+        点了没反应。正确：/retry <n>｜/retry_del <n>（n = retry 榜 1 基序号）。
+        """
+        from tg_userbot import state as _state
+        _state.QUEUE["retry"] = [
+            {"id": "r1", "final_name": "任务一.mp4", "attempts": 1,
+             "next_retry_at": time.time() + 60},
+            {"id": "r2", "final_name": "任务二.mp4", "attempts": 2,
+             "next_retry_at": time.time() + 60},
+        ]
+        try:
+            data = await self._get_queues()
+            media = [p for p in data["problems"] if p["where"] == "媒体队列"]
+            by_label = {p["label"]: p for p in media}
+            self.assertEqual(by_label["任务二.mp4"]["hint"],
+                             "/retry 2｜/retry_del 2")
+        finally:
+            _state.QUEUE["retry"] = []
+
 
 class QueueDetailTest(unittest.IsolatedAsyncioTestCase):
     """/api/queue_detail：单渠道四段队列（正在执行/排队/失败带原因/已完成）。"""

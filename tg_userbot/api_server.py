@@ -2084,12 +2084,16 @@ async def _queue_problems():
         from . import state as _state
         async with _state.QUEUE_LOCK:
             retry = list(_state.QUEUE.get("retry", []))
-        for r in retry[:10]:
+        for _i, r in enumerate(retry[:10]):
             _add("媒体队列",
                  (r.get("final_name") or r.get("name") or r.get("label")
                   or r.get("url") or r.get("id", "?")),
                  "RETRY", r.get("attempts"), r.get("next_retry_at"),
-                 "/retry 或 /queue del",
+                 # 2026-12-17 修：旧 hint「/retry 或 /queue del」没有序号、
+                 # 还指向 /queue del（那是 tasks 的序号，不是 retry 榜的）
+                 # → 前端整串当命令执行，点了没反应。改为带序号的两个命令
+                 # （｜分隔成两个按钮）：/retry N 重放、/retry_del N 移除。
+                 f"/retry {_i + 1}｜/retry_del {_i + 1}",
                  url=_qd_media_link(r))
     except Exception:
         pass

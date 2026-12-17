@@ -1737,6 +1737,15 @@ async function loadQueueDetail(force) {
 /* ⚠️ 失败与重试（全链路，2026-11-10）：与 /api/queues 同一份响应渲染，
    SSE 每 2s 随流刷新，零额外请求。每行：渠道徽章 + 内容 + 状态标签 +
    重试次数 + 退避倒计时（next_in）+ 处置命令（hint 可点即执行）。 */
+async function problemCmd(cmd, needConfirm) {
+  // 用页内模态框而不是原生 confirm：WebView 未设 WebChromeClient 时
+  // confirm() 静默返回 false，按钮「点了没反应」（与 queueDel 同因）。
+  if (needConfirm && !await fsModal({
+      title: "确认执行",
+      body: "执行 " + cmd + " ？此操作不可恢复",
+      okText: "执行"})) return;
+  await runCmdDirect(cmd);
+}
 function renderProblems(problems) {
   const el = document.getElementById("problems");
   if (!el) return;
@@ -1770,9 +1779,9 @@ function renderProblems(problems) {
         p.hint.split("｜").map(c => {
           const cmd = c.trim();
           const needConfirm = /cancel|del/i.test(cmd);
-          const onclick = (needConfirm
-            ? 'if(confirm(\'确认删除/取消？此操作不可恢复\'))' : '')
-            + 'runCmdDirect(\'' + esc(cmd).replace(/'/g, "\\'") + '\')';
+          const safe = esc(cmd).replace(/'/g, "\\'");
+          const onclick = 'problemCmd(\'' + safe + '\',' +
+            (needConfirm ? 'true' : 'false') + ')';
           const label = /retry/i.test(cmd) ? "🔁 " + cmd
             : needConfirm ? "🗑 " + cmd
             : "⚡ " + cmd;
