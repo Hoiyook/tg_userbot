@@ -4590,6 +4590,24 @@ class TaskDomain:
             logger.info(f"{self.emoji} {self.what}已放回待处理（停机取消）")
         return ok
 
+    def renew_lease(self, key, lease_seconds=900, now=None):
+        """在途 PROCESSING 续租（长任务心跳，2026-12-18）。
+
+        B站 178 个视频的合集下载超过 900s 租约后，周期回收会把仍在跑的
+        PROCESSING 行误改回 PENDING——面板显示「正在执行 0 / 排队 17」，
+        还暴露在租约过期后被重领的风险。worker 框架在 process 期间定时
+        调本方法续租；真崩溃的进程停止续租，租约照样自然过期可恢复。"""
+        now = _now(now)
+
+        def do(conn):
+            cur = _execute(
+                conn, f"UPDATE {self.table} SET lease_until=? "
+                f"WHERE {self.key}=? AND status=?",
+                (now + int(lease_seconds), str(key), self.PROCESSING))
+            return bool(cur.rowcount)
+
+        return _write(do, f"续租 {self.what}")
+
     def recover_expired(self, now=None):
         """租约过期的 PROCESSING → PENDING（崩溃自愈）。"""
         now = _now(now)

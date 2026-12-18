@@ -767,6 +767,67 @@ class RestartRecoveryTest(_DbTestCase):
             self.assertEqual(asyncio.run(go()), "cancelled")
         self.assertEqual(runtime_db.BILI_TASKS.get("u2")["status"], "PENDING")
 
+    def test_renew_lease_extends_and_blocks_recovery(self):
+        """在途续租：lease_until 推后；未过期不被周期回收误放回 PENDING。"""
+        runtime_db.BILI_TASKS.enqueue("u2")
+        row = runtime_db.BILI_TASKS.claim_next(now=1000)
+        self.assertEqual(row["status"], "PROCESSING")
+        self.assertEqual(row["lease_until"], 1900)
+        self.assertTrue(runtime_db.BILI_TASKS.renew_lease(
+            "u2", now=1800, lease_seconds=900))
+        self.assertEqual(runtime_db.BILI_TASKS.get("u2")["lease_until"], 2700)
+        runtime_db.BILI_TASKS.recover_expired(now=2000)
+        self.assertEqual(runtime_db.BILI_TASKS.get("u2")["status"],
+                         "PROCESSING")
+        runtime_db.BILI_TASKS.recover_expired(now=2800)
+        self.assertEqual(runtime_db.BILI_TASKS.get("u2")["status"], "PENDING")
+
+    def test_worker_renews_lease_during_long_task(self):
+        """长任务处理期间框架持续续租：租约被推到过期也不会被周期回收
+        打回 PENDING（2026-12-18 B站 178 合集跑 15 分钟被误判的回归）。"""
+        worker = bili_dl._WORKER
+        old = (worker.recover_seconds, worker.poll_seconds,
+               worker.idle_sleep, worker.lease_renew_seconds)
+        worker.recover_seconds = 0.05
+        worker.poll_seconds = 0.02
+        worker.idle_sleep = 0.0
+        worker.lease_renew_seconds = 0.02
+        runtime_db.BILI_TASKS.enqueue("u2")
+        seen = {"calls": 0, "status": None}
+        orig = runtime_db.BILI_TASKS.renew_lease
+
+        def spy(key, *a, **k):
+            seen["calls"] += 1
+            return orig(key, *a, **k)
+
+        async def slow_process(task):
+            runtime_db.BILI_TASKS.update("u2", lease_until=1)  # 模拟已过期
+            await asyncio.sleep(0.4)
+
+        async def go():
+            with mock.patch.object(worker, "process",
+                                   side_effect=slow_process), \
+                 mock.patch.object(runtime_db.BILI_TASKS, "renew_lease",
+                                   side_effect=spy):
+                lt = asyncio.ensure_future(worker.run())
+                await asyncio.sleep(0.15)
+                row = runtime_db.BILI_TASKS.get("u2")
+                seen["status"] = row["status"] if row else None
+                lt.cancel()
+                try:
+                    await lt
+                except asyncio.CancelledError:
+                    pass
+
+        try:
+            asyncio.run(go())
+        finally:
+            (worker.recover_seconds, worker.poll_seconds,
+             worker.idle_sleep, worker.lease_renew_seconds) = old
+        self.assertGreaterEqual(seen["calls"], 2, "心跳必须真的续租")
+        self.assertEqual(seen["status"], "PROCESSING",
+                         "长任务在途不能被周期回收误打回 PENDING")
+
     def test_periodic_lease_recovery_is_enabled(self):
         """线上 worker 必须开着周期租约回收：硬杀后的幽灵 PROCESSING 靠它捡回。"""
         self.assertEqual(bili_dl._WORKER.recover_seconds, 300.0)

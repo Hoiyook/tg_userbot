@@ -119,6 +119,9 @@ class _BiliWorker(SerialTaskWorker):
     def recover_startup(self):
         runtime_db.BILI_TASKS.recover_expired()
 
+    def renew_lease(self, task):
+        return runtime_db.BILI_TASKS.renew_lease(task["url"])
+
     async def process(self, task):
         from . import notify
         global _BILI_RUNNING

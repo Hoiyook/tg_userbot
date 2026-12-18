@@ -36,6 +36,7 @@ class SerialTaskWorker:
     idle_sleep = 0.0              # 每完成一条的节流间隔（防风控）
     error_sleep = 10.0            # 轮内异常后的冷却
     recover_seconds = 0.0         # >0：框架自带周期租约回收循环（秒）
+    lease_renew_seconds = 120.0   # 在途续租心跳间隔（900s 租约 × 1/3 内）
 
     def __init__(self):
         self._current = None      # 在途任务（release/状态视图用）
@@ -66,6 +67,12 @@ class SerialTaskWorker:
 
     def recover_periodic(self):
         """周期恢复过期租约（recover_seconds>0 时由框架调度）。默认无操作。"""
+
+    def renew_lease(self, task):
+        """在途任务续租（可选钩子，长任务防租约过期被周期回收误放回）。
+
+        默认无操作；有 DB 租约域的 worker 覆写（DomainWorker / bili）。"""
+        return False
 
     def extras_start(self):
         """附加常驻循环（子类自建 task 并持强引用）。默认无操作。"""
@@ -116,6 +123,16 @@ class SerialTaskWorker:
                     await asyncio.sleep(self.poll_seconds)
                     continue
                 self._current = task
+                heartbeat = None
+                # 在途续租心跳（2026-12-18）：长任务（B站合集等）跑超
+                # 900s 租约时，周期回收会把 PROCESSING 行放回 PENDING。
+                # 有续租钩子的 worker 处理期间定时续租；进程崩溃停止
+                # 续租，租约自然过期照样能被回收。
+                if (self.recover_seconds > 0
+                        and type(self).renew_lease
+                        is not SerialTaskWorker.renew_lease):
+                    heartbeat = asyncio.ensure_future(
+                        self._lease_heartbeat(task))
                 try:
                     await self.process(task)
                 except asyncio.CancelledError:
@@ -128,6 +145,8 @@ class SerialTaskWorker:
                     logger.info(f"{self.name} 停机取消：已放回待处理")
                     raise
                 finally:
+                    if heartbeat is not None:
+                        heartbeat.cancel()
                     self._current = None
                 if self.idle_sleep > 0:
                     await asyncio.sleep(self.idle_sleep)
@@ -136,6 +155,18 @@ class SerialTaskWorker:
             except Exception as e:
                 logger.exception(f"{self.name} worker 轮询异常：{e}")
                 await asyncio.sleep(self.error_sleep)
+
+    async def _lease_heartbeat(self, task):
+        """处理期间定时续租（协程异常不影响任务本身）。"""
+        try:
+            while True:
+                await asyncio.sleep(max(0.01, float(self.lease_renew_seconds)))
+                try:
+                    self.renew_lease(task)
+                except Exception as e:
+                    logger.warning(f"{self.name} 在途任务续租失败（忽略）：{e}")
+        except asyncio.CancelledError:
+            raise
 
     async def _periodic_recover_loop(self):
         """周期租约回收：过期的在途（挂死/SIGKILL 遗留）回 PENDING。"""
@@ -226,6 +257,11 @@ class DomainWorker(SerialTaskWorker):
         # 30s 即 SIGKILL）遗留的 PROCESSING 行，租约一过期就放回 PENDING，
         # 不必等下次进程重启（2026-12-07）
         self.domain.recover_expired()
+
+    def renew_lease(self, task):
+        # 长任务在途续租（2026-12-18）：B站/ X / pixiv 跑超 900s 租约时
+        # 避免周期回收把在途 PROCESSING 误放回 PENDING
+        return self.domain.renew_lease(task[self.key_field])
 
     def queue_rows(self, limit=12):
         """队列行（状态文本/看板用）；DB 不可用返回空（不炸状态页）。"""
