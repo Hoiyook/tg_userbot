@@ -505,26 +505,45 @@ async def backfill_author(name, months=None):
             months=months)
     except runtime_db.DbUnavailable as e:
         return f"{TEXT_PREFIX}\n❌ Runtime DB 不可用：{e}"
+    # 窗口外存量（2026-12-18）：最近 months 个月内 0 帖 ≠ 没这个作者。
+    # 旧逻辑把「窗口内过滤后为空」也当「没有叫…的扫描记录」直接返回，
+    # 结果 15 个只有旧帖的作者每圈被游标扫过却从不记 last_run（面板停在
+    # 11 月/—）、也不跑追新，面板点「执行」秒退无通知（日志只打
+    # 「插队回填完成：🐾 Pawchive」）——看起来完全没生效。改为：仍以
+    # 「空回填」走完整流程（记 last_run + 追新扫描），只是不逐帖比详情。
+    stale_only = False
+    head_rows = rows
     if not rows:
+        try:
+            rows_all = runtime_db.posts_for_backfill(
+                creator_name=name_part or None, creator_id=id_part,
+                months=None)
+        except runtime_db.DbUnavailable as e:
+            return f"{TEXT_PREFIX}\n❌ Runtime DB 不可用：{e}"
+        if rows_all and months:
+            stale_only = True
+            head_rows = rows_all
+    if not head_rows:
         return (f"{TEXT_PREFIX}\n❌ 没有叫「{label}」的扫描记录\n"
                 "注意：backfill 是**按作者名**回填历史帖（如 /paw backfill SillyTeshii）；"
                 "多词作者名直接跟在后面。先 /paw search <词> 确认名字")
     by_id = {}
-    for r in rows:
+    for r in head_rows:
         by_id.setdefault(r["creator_id"], []).append(r)
     if len(by_id) > 1:
         breakdown = "\n".join(
             f"  · {rs[0]['creator_name']}#{cid}（{len(rs)} 帖）"
             for cid, rs in by_id.items())
         return (f"{TEXT_PREFIX}\n⚠️ 「{name_part}」名下有 {len(by_id)} 个"
-                f"创作者（共 {len(rows)} 帖），请定向回填：\n{breakdown}\n"
+                f"创作者（共 {len(head_rows)} 帖），请定向回填：\n{breakdown}\n"
                 "用法：/paw_backfill 名字#id 或 /paw_backfill 数字id")
     only_cid = str(next(iter(by_id)))
+    head = head_rows[0]
     if only_cid in paused_author_ids():
-        return (f"{TEXT_PREFIX}\n⏸ 作者「{rows[0]['creator_name']}」#{only_cid} "
+        return (f"{TEXT_PREFIX}\n⏸ 作者「{head['creator_name']}」#{only_cid} "
                 "已暂停扫描/排队（/paw resume_author 恢复后再回填）")
     scope_txt = f"最近 {months} 个月" if months else "全部存量"
-    state.PAW_SCAN_RUNNING = f"回填 {rows[0]['creator_name']}（{scope_txt}）"
+    state.PAW_SCAN_RUNNING = f"回填 {head['creator_name']}（{scope_txt}）"
     state.PAW_SCAN_PROGRESS = {
         "started": time.monotonic(), "stage": "回填详情", "detail": "0/0"}
     try:
@@ -587,7 +606,7 @@ async def backfill_author(name, months=None):
         added_total = posts_touched = gone = fetch_failed = 0
         skipped = 0
         todo = rows
-        cid = str(rows[0]["creator_id"])
+        cid = str(head["creator_id"])
         t_start = time.monotonic()
         try:
             # ── ① 列表 diff 预取（2026-11-27）：一次翻完 3 个月窗口的列表
@@ -603,12 +622,12 @@ async def backfill_author(name, months=None):
                               ).isoformat()
                     lst = await asyncio.get_event_loop().run_in_executor(
                         None, lambda: fetch_creator_posts(
-                            rows[0]["service"], cid,
+                            head["service"], cid,
                             config.PAWCHIVE_COOKIE or None,
                             known_ids=None, until_date=since_))
                     list_map = {str(p.get("id")): p for p in (lst or [])}
                     logger.info(f"🐾 列表 diff 预取 {len(list_map)} 帖"
-                                f"（{rows[0]['creator_name']}）")
+                                f"（{head['creator_name']}）")
                 except Exception as e:
                     logger.warning(f"🐾 列表预取失败，降级逐帖详情：{e}")
             # ── ② 断点续跑：上次被重启/让位打断 → 24h 内接着跑
@@ -616,7 +635,7 @@ async def backfill_author(name, months=None):
             todo = [r for r in rows if str(r["post_id"]) not in done_ids]
             skipped = len(rows) - len(todo)
             if skipped:
-                logger.info(f"🐾 断点续跑 {rows[0]['creator_name']}："
+                logger.info(f"🐾 断点续跑 {head['creator_name']}："
                             f"跳过已完成 {skipped} 帖")
             total = len(rows)
             need_detail = []
@@ -673,9 +692,9 @@ async def backfill_author(name, months=None):
             # 追新扫描（方案 A）：回填只重查已知帖，作者新发的帖子靠
             # 这次轻量枚举收录（known_ids 增量早停，无新帖 1~2 页即停）
             _creator = {
-                "service": rows[0]["service"],
-                "id": rows[0]["creator_id"],
-                "name": rows[0]["creator_name"],
+                "service": head["service"],
+                "id": head["creator_id"],
+                "name": head["creator_name"],
             }
             if list_map is not None:
                 # 列表已经把 3 个月窗口翻全 → 直接落库，不再二次联网
@@ -688,20 +707,29 @@ async def backfill_author(name, months=None):
             else:
                 caught_new, fetched_n = await _catch_up_scan(_creator)
             # 面板「作者回填情况」的最近执行时间（成功跑完才记）
-            record_author_backfill(rows[0]["creator_id"])
-            _clear_resume(rows[0]["creator_id"])   # 跑完清断点
+            record_author_backfill(head["creator_id"])
+            _clear_resume(head["creator_id"])   # 跑完清断点
             _mode = ("列表 diff" if list_map is not None else "逐帖详情")
-            summary = (
-                f"🐾 回填完成：{rows[0]['creator_name']}（{_mode}）\n"
-                f"检查 {len(rows)} 帖"
-                + (f"（断点跳过 {skipped}）" if skipped else "")
-                + f"｜站点已无 {gone} 帖"
-                + (f"｜拉取失败 {fetch_failed} 帖" if fetch_failed else "")
-                + f"\n补录新附件 {added_total} 个（涉及 {posts_touched} 帖，"
-                "已重开入队只下新增）"
-                + (f"\n🆕 追新扫描：新收录 {caught_new} 帖"
-                   f"（拉取 {fetched_n}）" if caught_new else
-                   f"\n追新扫描：无新帖（拉取 {fetched_n}）"))
+            if stale_only:
+                summary = (
+                    f"🐾 回填完成：{head['creator_name']}（近期无帖）\n"
+                    f"最近 {months} 个月内 0 帖（存量 {len(head_rows)} 帖"
+                    "均在窗口外，未逐帖比对）"
+                    + (f"\n🆕 追新扫描：新收录 {caught_new} 帖"
+                       f"（拉取 {fetched_n}）" if caught_new else
+                       f"\n追新扫描：无新帖（拉取 {fetched_n}）"))
+            else:
+                summary = (
+                    f"🐾 回填完成：{head['creator_name']}（{_mode}）\n"
+                    f"检查 {len(rows)} 帖"
+                    + (f"（断点跳过 {skipped}）" if skipped else "")
+                    + f"｜站点已无 {gone} 帖"
+                    + (f"｜拉取失败 {fetch_failed} 帖" if fetch_failed else "")
+                    + f"\n补录新附件 {added_total} 个（涉及 {posts_touched} 帖，"
+                    "已重开入队只下新增）"
+                    + (f"\n🆕 追新扫描：新收录 {caught_new} 帖"
+                       f"（拉取 {fetched_n}）" if caught_new else
+                       f"\n追新扫描：无新帖（拉取 {fetched_n}）"))
             if added_total:
                 summary += "\nworker 将自动补下，完成进度看 /paw progress"
         except asyncio.CancelledError:
@@ -724,7 +752,7 @@ async def backfill_author(name, months=None):
     task = asyncio.create_task(_run())
     _SPAWNED_SCANS.add(task)
     task.add_done_callback(_SPAWNED_SCANS.discard)
-    return (f"{TEXT_PREFIX}\n🔁 开始回填 {rows[0]['creator_name']}"
+    return (f"{TEXT_PREFIX}\n🔁 开始回填 {head['creator_name']}"
             f"（{len(rows)} 帖，节流 {BACKFILL_THROTTLE_SECONDS}s/帖，"
             "预计需一段时间）\n进度看 /paw status，完成后通知")
 
@@ -1579,6 +1607,20 @@ def backfill_status_overview() -> dict:
     }
 
 
+def _receipt_brief(text, limit=80):
+    """回执取「有用的一行」：跳过 TEXT_PREFIX 首行。
+
+    backfill_author 回执固定以「🐾 Pawchive」开头，旧逻辑取 splitlines()[0]
+    导致历史摘要/日志清一色只剩「🐾 Pawchive」，看不出跑了哪个作者、
+    成功还是报错。"""
+    lines = [ln.strip() for ln in str(text or "").strip().splitlines()
+             if ln.strip()]
+    for ln in lines:
+        if ln != TEXT_PREFIX:
+            return ln[:limit]
+    return (lines[0] if lines else "")[:limit]
+
+
 async def backfill_round(start_index=0):
     """跑一轮：从游标起取 PAWB_MAX_AUTHORS_PER_ROUND 个作者串行回填。
 
@@ -1612,7 +1654,7 @@ async def backfill_round(start_index=0):
         out = await backfill_author(f"{c['creator_name']}#{c['creator_id']}")
         done += 1
         # backfill_author 返回回执文案；摘要取首行
-        summaries.append(out.strip().splitlines()[0][:60])
+        summaries.append(_receipt_brief(out, 60))
         # 等本作者的后台 _run 真正完成再判下一个（2026-11-07 吞吐修复：
         # author1 刚派发后台、author2 立即让位——每轮实际只处理 1 个，
         # 比设计的 3 个慢 3 倍）。2026-11-27：60s 轮询改事件等待（小作者
@@ -1769,7 +1811,7 @@ async def _backfill_priority_one(item):
         _save_priority(q)
         return 0, f"⏸ 让位进行中任务（{state.PAW_SCAN_RUNNING}）"
     out = await backfill_author(f"{hit['creator_name']}#{hit['creator_id']}")
-    first = out.strip().splitlines()[0][:80]
+    first = _receipt_brief(out, 80)
     if "⏳ 已有扫描" in out:
         # 抢锁失败（检查与调用之间有空隙）：塞回队头，10 分钟后重试
         q = _load_priority()

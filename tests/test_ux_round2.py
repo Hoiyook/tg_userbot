@@ -2375,10 +2375,13 @@ class BackfillRunTest(unittest.IsolatedAsyncioTestCase):
         runtime_db.close_db()
         self.addCleanup(runtime_db.close_db)
         self.assertTrue(runtime_db.init_db())
+        import datetime as _dt
+        recent = ((_dt.date.today() - _dt.timedelta(days=10)).isoformat()
+                  + "T00:00:00")
         runtime_db.enqueue_pawchive_posts(
             "patreon", "1", "MofuMochii", [{
                 "post_id": "p1", "title": "帖1",
-                "published": "2026-09-01T00:00:00",
+                "published": recent,
                 "post_url": "https://x/p1",
                 "subdir": "Pawchive/MofuMochii/p1",
                 "files": [{"url": "https://f/p1/a.rar", "filename": "a.rar"}],
@@ -2444,6 +2447,63 @@ class BackfillRunTest(unittest.IsolatedAsyncioTestCase):
     async def test_unknown_author(self):
         msg = await pawchive.backfill_author("不存在")
         self.assertIn("没有叫", msg)
+
+    async def test_old_only_author_checked_and_recorded(self):
+        """窗口外存量作者（最近 3 个月 0 帖）→ 不再秒退报「没有叫」：
+        照常走完整流程记 last_run（面板不再停 11 月）+ 追新扫描，通知
+        说明近期无帖。2026-12-18 修复。"""
+        import datetime as _dt
+        old = ((_dt.date.today() - _dt.timedelta(days=200)).isoformat()
+               + "T00:00:00")
+        runtime_db.enqueue_pawchive_posts(
+            "patreon", "9", "OldAuthor", [{
+                "post_id": "old1", "title": "旧帖", "published": old,
+                "post_url": "https://x/old1",
+                "subdir": "Pawchive/OldAuthor/old1",
+                "files": [{"url": "https://f/old1/a.png",
+                           "filename": "a.png"}],
+                "ext_links": []}], scan_batch="t")
+        last_path = os.path.join(self.dir, "author_last.json")
+        with mock.patch.object(pawchive, "_author_last_path",
+                               return_value=last_path), \
+             mock.patch.object(pawchive, "fetch_creator_posts",
+                               return_value=[]), \
+             mock.patch.object(pawchive, "fetch_post_detail",
+                               side_effect=AssertionError(
+                                   "窗口外存量不该逐帖拉详情")), \
+             mock.patch("tg_userbot.notify.notify_user",
+                        new=mock.AsyncMock()) as nu:
+            msg = await pawchive.backfill_author("OldAuthor")
+            self.assertIn("开始回填", msg)
+            for t in list(pawchive._SPAWNED_SCANS):
+                await t
+            pushed = "".join(str(c.args[0]) for c in nu.call_args_list)
+        with open(last_path, encoding="utf-8") as _f:
+            rec = (json.load(_f).get("9") or {})
+        self.assertTrue(rec.get("ts"), "空回填也必须记执行时间")
+        self.assertFalse(rec.get("seeded"))
+        self.assertIn("近期无帖", pushed)
+        self.assertIn("存量 1 帖", pushed)
+        self.assertIn("追新扫描", pushed)
+
+    async def test_round_summary_skips_prefix_line(self):
+        """backfill_round 摘要取有用行，不再清一色「🐾 Pawchive」。"""
+        with mock.patch.object(
+                pawchive, "list_scanned_creators",
+                return_value=[{"creator_id": "1", "creator_name": "A",
+                               "posts": 2}]), \
+             mock.patch.object(pawchive, "paused_author_ids",
+                               return_value=set()), \
+             mock.patch.object(
+                 pawchive, "backfill_author",
+                 new=mock.AsyncMock(return_value=(
+                     "🐾 Pawchive\n🔁 开始回填 A（2 帖，节流 2.5s/帖）"))), \
+             mock.patch.object(pawchive.asyncio, "sleep",
+                               new=mock.AsyncMock()):
+            done, text, cur = await pawchive.backfill_round(0)
+        self.assertEqual(done, 1)
+        self.assertIn("开始回填 A", text)
+        self.assertNotIn("🐾 Pawchive\n🐾 Pawchive", text)
 
 
 # ============================================================
@@ -4529,13 +4589,16 @@ class BackfillFailureSplitTest(unittest.IsolatedAsyncioTestCase):
         runtime_db.close_db()
         self.addCleanup(runtime_db.close_db)
         self.assertTrue(runtime_db.init_db())
+        import datetime as _dt
+        recent = ((_dt.date.today() - _dt.timedelta(days=10)).isoformat()
+                  + "T00:00:00")
         runtime_db.enqueue_pawchive_posts(
             "patreon", "1", "Who", [{
-                "post_id": "p1", "title": "t", "published": "2026-09-01",
+                "post_id": "p1", "title": "t", "published": recent,
                 "post_url": "https://x/p1", "subdir": "s1",
                 "files": [], "ext_links": [],
             }, {
-                "post_id": "p2", "title": "t", "published": "2026-09-01",
+                "post_id": "p2", "title": "t", "published": recent,
                 "post_url": "https://x/p2", "subdir": "s2",
                 "files": [], "ext_links": [],
             }], scan_batch="t")
