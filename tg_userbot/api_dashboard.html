@@ -1021,7 +1021,22 @@ async function loadPD() {
     const d = await api("/api/pd/jobs");
     if (!d.ok) { el.innerHTML = '<div class="note">🛰 ' + esc(d.error || "不可用") + '</div>'; return; }
     const jobs = d.jobs || {};
-    const names = Object.keys(jobs);
+    // 2026-12-18 owner：按添加时间倒序（最新任务在最上面）
+    const startedTs = s => {
+      const m = String(s || "").match(/^(\d\d)-(\d\d) (\d\d):(\d\d):(\d\d)$/);
+      if (!m) return 0;
+      const now = new Date();
+      let t = new Date(now.getFullYear(), +m[1] - 1, +m[2],
+                       +m[3], +m[4], +m[5]).getTime();
+      if (t > now.getTime() + 86400000) {   // 跨年（12 月条目在 1 月查看）
+        t = new Date(now.getFullYear() - 1, +m[1] - 1, +m[2],
+                     +m[3], +m[4], +m[5]).getTime();
+      }
+      return t;
+    };
+    const names = Object.keys(jobs).sort((a, b) =>
+      (startedTs(jobs[b].started) - startedTs(jobs[a].started))
+      || String(b).localeCompare(String(a)));
     if (!names.length) { el.innerHTML = '<div class="note">📭 没有 pixeldrain 任务。粘贴链接点「开始」。</div>'; return; }
     el.innerHTML = names.map(tag => {
       const j = jobs[tag];
