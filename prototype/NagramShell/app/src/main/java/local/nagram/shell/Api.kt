@@ -29,6 +29,8 @@ object Api {
         val permanent: Boolean = false,
         /** 成功时走的是 Telegram 中转（只代表已投递，不代表 userbot 已处理）。 */
         val viaTelegram: Boolean = false,
+        /** 连接层失败（超时/不可达）——换路探活或提前结束本轮扫描。 */
+        val networkDown: Boolean = false,
     )
 
     data class FlushResult(val remaining: Int, val dropped: Int)
@@ -254,6 +256,85 @@ object Api {
             }
         } catch (e: IOException) {
             Result(false, "后端不可达：${e.message ?: "网络错误"}", offline = true)
+        } catch (e: Exception) {
+            Result(false, "失败：${e.message}")
+        }
+    }
+
+    /** TG记录投递（2026-12-18）：直连 userbot 的 POST /api/tg_record，
+    只在 userbot 真正受理（路由完成且非「主客户端断连拉帖失败」）后返回
+    ok=true；瞬时失败返回 offline=true 让 app 后台重投（服务端按
+    request_id 幂等，重投不会重复入队）。 */
+    fun sendTgRecord(ctx: android.content.Context, text: String,
+                     requestId: String): Result {
+        val base = Prefs.resolveCached(ctx)
+        if (!base.startsWith("http")) {
+            return Result(false, "未配置服务器地址——TG记录需要「服务器直连」",
+                offline = true)
+        }
+        val r = postTgRecordTo(ctx, base, text, requestId)
+        if (!r.networkDown) return r
+        // 缓存地址不通/不是我们的服务 → 重新探活换路重试一次
+        val winner = probeBoth(ctx)
+        if (winner.isNotEmpty() && winner != base) {
+            Prefs.setLastGood(ctx, winner)
+            return postTgRecordTo(ctx, winner, text, requestId)
+        }
+        return r
+    }
+
+    private fun postTgRecordTo(ctx: android.content.Context, base: String,
+                               text: String, requestId: String): Result {
+        return try {
+            val conn = URL("$base/api/tg_record").openConnection()
+                    as HttpURLConnection
+            conn.requestMethod = "POST"
+            conn.connectTimeout = 8_000
+            // 服务端 dispatch 硬顶 120s；客户端读 45s 先回、下轮同 id 重投
+            // （服务端仍在处理会回 pending，已完成则回缓存 done）。
+            conn.readTimeout = 45_000
+            conn.doOutput = true
+            conn.setRequestProperty("Content-Type", "application/json")
+            val token = Prefs.token(ctx)
+            if (token.isNotEmpty()) {
+                conn.setRequestProperty("Authorization", "Bearer $token")
+            }
+            conn.outputStream.use { out ->
+                out.write(JSONObject().put("text", text)
+                    .put("request_id", requestId)
+                    .toString().toByteArray())
+            }
+            val code = conn.responseCode
+            val body = (if (code in 200..299) conn.inputStream
+            else conn.errorStream)?.bufferedReader()?.use { it.readText() } ?: ""
+            val obj = try { JSONObject(body) } catch (e: Exception) { JSONObject() }
+            val msg = obj.optString("message").ifEmpty {
+                obj.optString("error")
+            }
+            when {
+                code == 401 -> Result(false,
+                    "令牌无效（401）——请到配置页核对 token", offline = true)
+                code in 200..299 && obj.optBoolean("ok")
+                        && !obj.optBoolean("pending") ->
+                    Result(true, msg.ifEmpty { "userbot 已接收" })
+                code in 200..299 && obj.optBoolean("pending") ->
+                    Result(false, msg.ifEmpty { "⏳ userbot 正在处理中" },
+                        offline = true)
+                code in 200..299 && obj.optBoolean("permanent") ->
+                    Result(false, msg.ifEmpty { "永久失败" }, permanent = true)
+                code in 200..299 ->
+                    Result(false, msg.ifEmpty { "未确认受理" }, offline = true)
+                code == 400 && (obj.has("ok") || obj.has("permanent")) ->
+                    Result(false, msg.ifEmpty { "HTTP 400" }, permanent = true)
+                code == 429 || code >= 500 -> Result(false,
+                    msg.ifEmpty { "服务端暂时不可用（HTTP $code）" },
+                    offline = true)
+                else -> Result(false, msg.ifEmpty { "HTTP $code" },
+                    offline = true)
+            }
+        } catch (e: IOException) {
+            Result(false, "后端不可达：${e.message ?: "网络错误"}",
+                offline = true, networkDown = true)
         } catch (e: Exception) {
             Result(false, "失败：${e.message}")
         }

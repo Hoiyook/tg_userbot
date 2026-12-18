@@ -1346,6 +1346,118 @@ async def handle_enqueue(request):
     return _json(result, 200 if result.get("ok") else 400)
 
 
+async def handle_tg_record(request):
+    """套壳 app「TG记录」页签的逐条投递端点（2026-12-18）。
+
+    与 /api/enqueue 的差异：返回值把「是否真的被 userbot 受理」说清楚：
+      - {"ok": true,  "done": true}        userbot 已受理（终端成功，幂等缓存）
+      - {"ok": false, "pending": true, "retry": true}  上一次还在处理中，稍后重投
+      - {"ok": false, "retry": true}       瞬时失败（主客户端断连导致 t.me 拉帖
+        失败、超时、部分入队）——释放幂等认领，app 稍后同 id 重投会重新执行
+      - {"ok": false, "permanent": true}   确定性失败（无链接/帖子不存在），
+        app 停止重试并展示原因
+
+    为什么单独一个端点：现有 /api/enqueue 对 t.me 拉帖失败仍返回 ok=true
+    （routing 的 RouteResult 没有失败位），且 dispatch_link_text 会把该结果
+    写进 api_requests 永久缓存——代理断连时用它投递会「看似成功、实际没下」，
+    同 id 重投也只会拿回缓存的失败文案。TG记录必须等到 userbot 真正受理才
+    算完成，所以这里在 caching 之前就把 t.me 的 ❌/⚠️ 结果分流出来。
+    """
+    try:
+        body = await request.json()
+    except Exception:
+        return _json({"ok": False, "permanent": True,
+                      "error": "请求体不是合法 JSON"}, 400)
+    text = str(body.get("text") or "").strip()
+    if not text:
+        return _json({"ok": False, "permanent": True,
+                      "error": "缺少 text 字段"}, 400)
+    rid = _clean_request_id(body.get("request_id"))
+    if not rid:
+        return _json({"ok": False, "permanent": True,
+                      "error": "缺少合法 request_id（32 位十六进制）"}, 400)
+    from . import runtime_db as rdb
+    try:
+        claim_state, stored = rdb.api_request_claim(rid)
+    except Exception as e:
+        logger.warning(f"📝 TG记录幂等台账不可用（按可重试）：{e}")
+        return _json({"ok": False, "retry": True,
+                      "message": "幂等台账暂不可用"}, 503)
+    if claim_state == "done":
+        out = dict(stored or {"ok": True, "message": ""})
+        out["ok"] = True
+        out["done"] = True
+        out["duplicate"] = True
+        return _json(out)
+    if claim_state == "processing":
+        return _json({"ok": False, "pending": True, "retry": True,
+                      "message": "⏳ userbot 正在处理中"}, 200)
+
+    def _release():
+        try:
+            rdb.api_request_release(rid)
+        except Exception as e:
+            logger.warning(f"📝 TG记录幂等释放失败（忽略）：{e}")
+
+    try:
+        result = await asyncio.wait_for(
+            _dispatch_link_text_inner(text, surface="app"),
+            timeout=_DISPATCH_TIMEOUT_SECONDS)
+    except asyncio.TimeoutError:
+        _release()
+        return _json({"ok": False, "retry": True,
+                      "message": f"处理超时（>{_DISPATCH_TIMEOUT_SECONDS}s）"},
+                     200)
+    except asyncio.CancelledError:
+        _release()
+        raise
+    except Exception as e:
+        _release()
+        logger.exception(f"📝 TG记录分流异常：{e}")
+        return _json({"ok": False, "retry": True,
+                      "message": f"处理异常：{type(e).__name__}"}, 200)
+    routed = result.get("routed")
+    message = str(result.get("message") or "")
+    if not result.get("ok"):
+        _release()
+        return _json({"ok": False, "permanent": True, "routed": routed,
+                      "message": message or "没有识别到可处理的链接"}, 400)
+    if routed == "tme":
+        head = message.lstrip()
+        # 拉帖失败按异常类型分：网络层（断连/超时/OSError）才可重试；
+        # 用户名不存在（ValueError）之类重试也不会变，直接永久失败。
+        if head.startswith("❌ 拉取帖子失败"):
+            etype = head.rsplit("：", 1)[-1].strip()
+            transient = etype in (
+                "ConnectionError", "TimeoutError", "OSError",
+                "ClientConnectionError", "ClientOSError",
+                "ServerDisconnectedError", "ClientConnectorError",
+                "CancelledError", "IncompleteReadError",
+            )
+            _release()
+            return _json({"ok": False, "retry": transient,
+                          "permanent": not transient, "routed": routed,
+                          "message": message}, 200)
+        # 客户端未就绪/部分入队：userbot 还没真正接住，可重试
+        if (head.startswith("❌ 客户端未就绪")
+                or head.startswith("⚠️ 部分入队")):
+            _release()
+            return _json({"ok": False, "retry": True, "routed": routed,
+                          "message": message}, 200)
+        # 其余 ❌（帖子不存在/不是 t.me 链接等）：重试也不会变，停止重投
+        if head.startswith("❌"):
+            _release()
+            return _json({"ok": False, "permanent": True, "routed": routed,
+                          "message": message}, 200)
+    try:
+        rdb.api_request_complete(rid, result)
+    except Exception as e:
+        logger.warning(f"📝 TG记录幂等写回失败（忽略）：{e}")
+    logger.info(f"📝 TG记录已受理（{routed}）：{text[:60]}")
+    return _json({"ok": True, "done": True, "routed": routed,
+                  "message": message})
+
+
 async def handle_action(request):
     """动作白名单入口：全部薄封装既有服务函数（与 bot 菜单/命令同层）。
 
@@ -2660,6 +2772,7 @@ def make_app() -> web.Application:
         web.post("/api/pd/clean", handle_pd_clean),
         web.post("/api/cmd", handle_cmd),
         web.post("/api/enqueue", handle_enqueue),
+        web.post("/api/tg_record", handle_tg_record),
         web.post("/api/action/{name}", handle_action),
         web.get("/api/history", handle_history),
         web.get("/api/paw_schedule", handle_paw_schedule),

@@ -1220,6 +1220,169 @@ class BackupViewTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("CD2 不可达", data["error"])
 
 
+class TgRecordEndpointTest(unittest.IsolatedAsyncioTestCase):
+    """/api/tg_record：套壳 app「TG记录」逐条投递（2026-12-18）。
+
+    与 /api/enqueue 的区别是必须区分「userbot 真的受理」和「瞬时失败可重投」：
+    代理断连时 t.me 拉帖失败不能当成功缓存，否则 app 以为完成、参数丢失。
+    """
+
+    RID = "0123456789abcdef0123456789abcdef"
+    TEXT = "https://t.me/pppp1993/8300 /目录 -e jpg png"
+
+    async def _post(self, rid=None, text=None):
+        client = make_client()
+        await client.start_server()
+        try:
+            resp = await client.post("/api/tg_record", data=json.dumps({
+                "text": self.TEXT if text is None else text,
+                "request_id": self.RID if rid is None else rid}))
+            return resp.status, await resp.json()
+        finally:
+            await client.close()
+
+    def _store_patches(self, store):
+        return (
+            mock.patch.object(runtime_db_mod, "api_request_claim",
+                              side_effect=store.claim),
+            mock.patch.object(runtime_db_mod, "api_request_complete",
+                              side_effect=store.complete),
+            mock.patch.object(runtime_db_mod, "api_request_release",
+                              side_effect=store.release),
+        )
+
+    async def test_success_marks_done_and_caches(self):
+        store = _FakeRequestStore()
+        p1, p2, p3 = self._store_patches(store)
+        ok_result = {"ok": True, "routed": "tme",
+                     "message": "📥 t.me 帖已入队：X · 1 个文件"}
+        with p1, p2, p3, mock.patch.object(
+                api_server, "_dispatch_link_text_inner",
+                new=mock.AsyncMock(return_value=ok_result)) as dp:
+            status, data = await self._post()
+            self.assertEqual(status, 200)
+            self.assertTrue(data["ok"])
+            self.assertTrue(data["done"])
+            self.assertFalse(data.get("duplicate"))
+            # 参数原文完整送给 routing（标签/扩展名过滤由 routing 解析）
+            self.assertEqual(dp.await_args.args[0], self.TEXT)
+            self.assertEqual(store.rows[self.RID]["status"], "DONE")
+            # 同 id 重投：直接返回缓存 done，不再执行分流
+            with mock.patch.object(
+                    api_server, "_dispatch_link_text_inner",
+                    new=mock.AsyncMock(side_effect=AssertionError("不该重复执行"))) as dp2:
+                status2, data2 = await self._post()
+            self.assertEqual(status2, 200)
+            self.assertTrue(data2["ok"])
+            self.assertTrue(data2["done"])
+            self.assertTrue(data2.get("duplicate"))
+            self.assertEqual(dp2.await_count, 0)
+
+    async def test_tme_fetch_failure_is_retryable_and_retries_clean(self):
+        store = _FakeRequestStore()
+        p1, p2, p3 = self._store_patches(store)
+        fail_result = {"ok": True, "routed": "tme",
+                       "message": "❌ 拉取帖子失败（不在该频道/无权限/已删除）：ConnectionError"}
+        with p1, p2, p3, mock.patch.object(
+                api_server, "_dispatch_link_text_inner",
+                new=mock.AsyncMock(return_value=fail_result)):
+            status, data = await self._post()
+        self.assertEqual(status, 200)
+        self.assertFalse(data["ok"])
+        self.assertTrue(data.get("retry"))
+        self.assertFalse(data.get("permanent"))
+        self.assertIn("拉取帖子失败", data["message"])
+        self.assertNotIn(self.RID, store.rows, "瞬时失败必须释放认领才能重投")
+        # 网络恢复后同 id 重投：重新执行并成功
+        ok_result = {"ok": True, "routed": "tme",
+                     "message": "📥 t.me 帖已入队：X · 1 个文件"}
+        with p1, p2, p3, mock.patch.object(
+                api_server, "_dispatch_link_text_inner",
+                new=mock.AsyncMock(return_value=ok_result)) as dp_retry:
+            status2, data2 = await self._post()
+        self.assertTrue(data2["ok"])
+        self.assertTrue(data2["done"])
+        self.assertEqual(dp_retry.await_count, 1)
+
+    async def test_tme_partial_enqueue_is_retryable(self):
+        store = _FakeRequestStore()
+        p1, p2, p3 = self._store_patches(store)
+        with p1, p2, p3, mock.patch.object(
+                api_server, "_dispatch_link_text_inner",
+                new=mock.AsyncMock(return_value={
+                    "ok": True, "routed": "tme",
+                    "message": "⚠️ 部分入队（1/2），其余见日志重发一次即可：X"})):
+            _, data = await self._post()
+        self.assertFalse(data["ok"])
+        self.assertTrue(data.get("retry"))
+        self.assertNotIn(self.RID, store.rows)
+
+    async def test_tme_username_error_is_permanent_not_retry(self):
+        """用户名不存在（ValueError）重试也不会变 → permanent，不无限重投。"""
+        store = _FakeRequestStore()
+        p1, p2, p3 = self._store_patches(store)
+        with p1, p2, p3, mock.patch.object(
+                api_server, "_dispatch_link_text_inner",
+                new=mock.AsyncMock(return_value={
+                    "ok": True, "routed": "tme",
+                    "message": "❌ 拉取帖子失败（不在该频道/无权限/已删除）：ValueError"})):
+            status, data = await self._post()
+        self.assertEqual(status, 200)
+        self.assertFalse(data["ok"])
+        self.assertTrue(data.get("permanent"))
+        self.assertFalse(data.get("retry"))
+        self.assertNotIn(self.RID, store.rows)
+
+    async def test_tme_permanent_failure_not_retried(self):
+        store = _FakeRequestStore()
+        p1, p2, p3 = self._store_patches(store)
+        with p1, p2, p3, mock.patch.object(
+                api_server, "_dispatch_link_text_inner",
+                new=mock.AsyncMock(return_value={
+                    "ok": True, "routed": "tme",
+                    "message": "❌ 帖子不存在（可能已删除）"})):
+            status, data = await self._post()
+        self.assertEqual(status, 200)
+        self.assertFalse(data["ok"])
+        self.assertTrue(data.get("permanent"))
+        self.assertFalse(data.get("retry"))
+        self.assertNotIn(self.RID, store.rows)
+
+    async def test_unrecognized_text_permanent(self):
+        store = _FakeRequestStore()
+        p1, p2, p3 = self._store_patches(store)
+        with p1, p2, p3, mock.patch.object(
+                api_server, "_dispatch_link_text_inner",
+                new=mock.AsyncMock(return_value={
+                    "ok": False, "routed": None,
+                    "message": "没有识别到可处理的链接"})):
+            status, data = await self._post()
+        self.assertEqual(status, 400)
+        self.assertFalse(data["ok"])
+        self.assertTrue(data.get("permanent"))
+        self.assertNotIn(self.RID, store.rows)
+
+    async def test_processing_returns_pending_without_dispatch(self):
+        store = _FakeRequestStore()
+        store.rows[self.RID] = {"status": "PROCESSING", "result": None}
+        p1, p2, p3 = self._store_patches(store)
+        with p1, p2, p3, mock.patch.object(
+                api_server, "_dispatch_link_text_inner",
+                new=mock.AsyncMock(side_effect=AssertionError("不该重复执行"))) as dp:
+            status, data = await self._post()
+        self.assertEqual(status, 200)
+        self.assertFalse(data["ok"])
+        self.assertTrue(data.get("pending"))
+        self.assertTrue(data.get("retry"))
+        self.assertEqual(dp.await_count, 0)
+
+    async def test_missing_request_id_rejected(self):
+        status, data = await self._post(rid="not-a-valid-id")
+        self.assertEqual(status, 400)
+        self.assertFalse(data["ok"])
+        self.assertTrue(data.get("permanent"))
+
+
 async def _post_json(client, path, body):
     resp = await client.post(path, data=json.dumps(body))
     return await resp.json()

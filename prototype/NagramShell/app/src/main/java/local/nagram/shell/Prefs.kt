@@ -12,6 +12,25 @@ import org.json.JSONObject
 data class SpoolItem(val id: String, val text: String,
                      val relayedAt: Long? = null)
 
+/** 一条 TG记录（2026-12-18）：待投递的 tg 链接+参数，直到 userbot 受理才完成。 */
+data class TgRecord(
+    val id: String,
+    val text: String,
+    val createdAt: Long,
+    val status: String = STATUS_PENDING,
+    val attempts: Int = 0,
+    val lastError: String = "",
+    val lastAttemptAt: Long = 0L,
+    val doneAt: Long = 0L,
+    val lastMessage: String = "",
+) {
+    companion object {
+        const val STATUS_PENDING = "pending"   // 待发送/待重试
+        const val STATUS_DONE = "done"         // userbot 已受理
+        const val STATUS_FAILED = "failed"     // 确定性失败（停止自动重试）
+    }
+}
+
 /**
  * 壳 app 的全部本地状态：服务器地址 / token / Telegram 中转配置 / 离线补投暂存。
  *
@@ -205,5 +224,125 @@ object Prefs {
     fun spoolRemove(ctx: Context, id: String) {
         val (items, _) = readSpool(ctx)
         writeSpool(ctx, items.filterNot { it.id == id })
+    }
+
+    // ── TG记录（2026-12-18）：tg 链接+参数本地暂存 + 参数标签 ──────────
+    private const val KEY_TG_PARAMS = "tg_params"
+    private const val KEY_TG_RECORDS = "tg_records"
+    private const val KEY_TG_RECORDS_BACKUP = "tg_records_backup"
+
+    /** 参数标签列表（点击追加到输入框链接末尾）。 */
+    @Synchronized
+    fun tgParams(ctx: Context): List<String> {
+        val raw = sp(ctx).getString(KEY_TG_PARAMS, "[]") ?: "[]"
+        return try {
+            val arr = JSONArray(raw)
+            (0 until arr.length()).mapNotNull { i ->
+                arr.optString(i).trim().takeIf { it.isNotEmpty() }
+            }.distinct()
+        } catch (e: Exception) {
+            emptyList()
+        }
+    }
+
+    @Synchronized
+    fun tgParamAdd(ctx: Context, param: String): Boolean {
+        val p = param.trim()
+        if (p.isEmpty()) return false
+        val cur = tgParams(ctx)
+        if (cur.contains(p)) return false
+        val arr = JSONArray()
+        (cur + p).forEach { arr.put(it) }
+        sp(ctx).edit().putString(KEY_TG_PARAMS, arr.toString()).apply()
+        return true
+    }
+
+    @Synchronized
+    fun tgParamRemove(ctx: Context, param: String): Boolean {
+        val cur = tgParams(ctx)
+        if (!cur.contains(param)) return false
+        val arr = JSONArray()
+        cur.filterNot { it == param }.forEach { arr.put(it) }
+        sp(ctx).edit().putString(KEY_TG_PARAMS, arr.toString()).apply()
+        return true
+    }
+
+    private fun readTgRecords(ctx: Context): List<TgRecord> {
+        val raw = sp(ctx).getString(KEY_TG_RECORDS, "[]") ?: "[]"
+        val arr = try {
+            JSONArray(raw)
+        } catch (e: Exception) {
+            sp(ctx).edit().putString(KEY_TG_RECORDS_BACKUP, raw).apply()
+            return emptyList()
+        }
+        val out = mutableListOf<TgRecord>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val id = o.optString("id")
+            if (id.isEmpty()) continue
+            out.add(TgRecord(
+                id = id,
+                text = o.optString("text"),
+                createdAt = o.optLong("created_at"),
+                status = o.optString("status", TgRecord.STATUS_PENDING)
+                    .ifEmpty { TgRecord.STATUS_PENDING },
+                attempts = o.optInt("attempts", 0),
+                lastError = o.optString("last_error", ""),
+                lastAttemptAt = o.optLong("last_attempt_at", 0L),
+                doneAt = o.optLong("done_at", 0L),
+                lastMessage = o.optString("last_message", ""),
+            ))
+        }
+        return out
+    }
+
+    private fun writeTgRecords(ctx: Context, items: List<TgRecord>) {
+        val arr = JSONArray()
+        for (r in items) {
+            arr.put(JSONObject()
+                .put("id", r.id)
+                .put("text", r.text)
+                .put("created_at", r.createdAt)
+                .put("status", r.status)
+                .put("attempts", r.attempts)
+                .put("last_error", r.lastError)
+                .put("last_attempt_at", r.lastAttemptAt)
+                .put("done_at", r.doneAt)
+                .put("last_message", r.lastMessage))
+        }
+        sp(ctx).edit().putString(KEY_TG_RECORDS, arr.toString()).apply()
+    }
+
+    @Synchronized
+    fun tgRecordsAll(ctx: Context): List<TgRecord> = readTgRecords(ctx)
+
+    /** 暂存一条（新条目时间戳最新；无上限，同 spool 语义）。 */
+    @Synchronized
+    fun tgRecordAdd(ctx: Context, text: String, id: String): TgRecord? {
+        val t = text.trim()
+        if (t.isEmpty() || id.isEmpty()) return null
+        val rec = TgRecord(id = id, text = t,
+            createdAt = System.currentTimeMillis())
+        writeTgRecords(ctx, listOf(rec) + readTgRecords(ctx))
+        return rec
+    }
+
+    @Synchronized
+    fun tgRecordUpdate(ctx: Context, id: String,
+                       transform: (TgRecord) -> TgRecord) {
+        val items = readTgRecords(ctx)
+        var hit = false
+        val out = items.map {
+            if (it.id == id) {
+                hit = true
+                transform(it)
+            } else it
+        }
+        if (hit) writeTgRecords(ctx, out)
+    }
+
+    @Synchronized
+    fun tgRecordRemove(ctx: Context, id: String) {
+        writeTgRecords(ctx, readTgRecords(ctx).filterNot { it.id == id })
     }
 }

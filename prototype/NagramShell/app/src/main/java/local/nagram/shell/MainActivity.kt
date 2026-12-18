@@ -65,6 +65,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.net.URLEncoder
 
@@ -117,11 +118,15 @@ fun App() {
     var spoolNote by remember { mutableStateOf("") }
     var tab by rememberSaveable { mutableStateOf("panel") }
     var flushTrigger by remember { mutableIntStateOf(0) }
+    // TG记录列表刷新版本：后台扫描/增删条目后 +1，TG记录页重读 Prefs
+    var tgVersion by remember { mutableIntStateOf(0) }
 
     // 补投触发点：启动、回到前台（ON_RESUME）、配置保存后。此前只在
     // Activity 创建时跑一次——app 进程一直活着时，离线暂存可能永远不补。
     LaunchedEffect(flushTrigger) {
         val res = withContext(Dispatchers.IO) { Api.flushSpool(ctx) }
+        withContext(Dispatchers.IO) { TgRecords.flush(ctx) }
+        tgVersion++
         spoolNote = when {
             res.remaining > 0 && res.dropped > 0 ->
                 "⏳ 有 ${res.remaining} 条离线分享待补投" +
@@ -129,6 +134,15 @@ fun App() {
             res.remaining > 0 -> "⏳ 有 ${res.remaining} 条离线分享待补投"
             res.dropped > 0 -> "⚠️ ${res.dropped} 条离线分享无法受理，已丢弃"
             else -> ""
+        }
+    }
+    // TG记录后台定时扫描（2026-12-18）：不依赖当前页签，进程活着就一直
+    // 逐条投递；只有 userbot 受理成功才转完成，瞬时失败退避重投。
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(TgRecords.SCAN_INTERVAL_MS)
+            val changed = withContext(Dispatchers.IO) { TgRecords.flush(ctx) }
+            if (changed) tgVersion++
         }
     }
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -179,6 +193,10 @@ fun App() {
                     onChanged = { spoolVersion++ },
                 )
                 tab == "scripts" -> ScriptsScreen()
+                tab == "tgrecords" -> TgRecordsScreen(
+                    version = tgVersion,
+                    onChanged = { tgVersion++; flushTrigger++ },
+                )
                 Prefs.httpConfigured(ctx) -> DashboardScreen(
                     onEdit = { editing = true },
                     onOpenSpool = { showSpool = true },
@@ -209,6 +227,9 @@ fun App() {
             TabItem("📥 暂存", tab == "spool", Modifier.weight(1f)) {
                 tab = "spool"
             }
+            TabItem("📝 TG记录", tab == "tgrecords", Modifier.weight(1f)) {
+                tab = "tgrecords"
+            }
         }
     }
 }
@@ -220,14 +241,15 @@ fun TabItem(label: String, selected: Boolean, modifier: Modifier,
     Box(modifier.clickable(onClick = onClick),
         contentAlignment = Alignment.Center) {
         Row(
+            // 2026-12-18 四页签：收窄内外边距，4 个等宽页签在窄屏不挤出屏幕
             Modifier
-                .padding(horizontal = 16.dp, vertical = 4.dp)
+                .padding(horizontal = 4.dp, vertical = 4.dp)
                 .background(if (selected) BrandSoft else Color.Transparent,
                     RoundedCornerShape(50))
-                .padding(horizontal = 18.dp, vertical = 8.dp),
+                .padding(horizontal = 8.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(label, fontSize = 14.sp,
+            Text(label, fontSize = 13.sp, maxLines = 1, softWrap = false,
                  fontWeight = if (selected) FontWeight.SemiBold
                               else FontWeight.Normal,
                  color = if (selected) Brand else InkMut)
