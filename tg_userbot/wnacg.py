@@ -249,14 +249,17 @@ async def _process_task(task):
     from .extract_worker import mount_of
     remote_dir = _remote_dir_for(task)
     mount_dir = mount_of(remote_dir)
-    local_dest = str(remote_dir).startswith("/Volumes/") and mount_dir is None
+    # 非 /115open 路径 = 本地落盘（如 /Volumes/V1/wnacg）。
+    # 2026-12-18 修复：此前写死 startswith("/Volumes/") 且后面无条件
+    # os.makedirs(mount_dir)——本地路径 mount_dir 为 None → TypeError，
+    # 每本 wnacg 都在落盘前炸（task 413606 实测）；本地分支改在下面建目标目录。
+    local_dest = (mount_dir is None
+                  and not str(remote_dir).startswith("/115open/"))
     if mount_dir is None and not local_dest:
         raise RuntimeError(f"挂载不可用：{remote_dir}"
                            "（CD2/挂载死了，稍后自动重试）")
-    # 作者子目录可能不存在：挂载 mkdir 即 CD2 建远端目录——必须先建，
-    # 后续 gRPC 列目录/上传对账才有处可查（首跑实测教训）
-    os.makedirs(mount_dir, exist_ok=True)
     if local_dest:
+        os.makedirs(remote_dir, exist_ok=True)
         # 本地直落：目标即 remote_dir（V1 本地卷，copy 完即到位）。
         # 2026-11-27 owner：本地落盘一律 zip→cbz（容器不变，只换后缀），
         # 任务文件名同步改掉——面板/通知/重试都按 cbz 显示。
@@ -271,6 +274,9 @@ async def _process_task(task):
             runtime_db.update_wnacg_task(aid, filename=out_name)
             task["filename"] = out_name
     else:
+        # 作者子目录可能不存在：挂载 mkdir 即 CD2 建远端目录——必须先建，
+        # 后续 gRPC 列目录/上传对账才有处可查（首跑实测教训）
+        os.makedirs(mount_dir, exist_ok=True)
         remote_now = await asyncio.to_thread(
             _remote_size_blocking, task["filename"], remote_dir)
         if remote_now != size:

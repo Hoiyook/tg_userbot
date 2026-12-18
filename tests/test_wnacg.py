@@ -3,6 +3,7 @@
 跑法：
     .venv/bin/python -m unittest tests.test_wnacg -v
 """
+import asyncio
 import atexit
 import os
 import shutil
@@ -231,11 +232,11 @@ class WorkerFlowTest(_DbCase):
             p.start()
             self.addCleanup(p.stop)
 
-    async def test_full_flow(self):
+    def test_full_flow(self):
         self._patch_net(size=2048)
         runtime_db.enqueue_wnacg_task(500)
         task = runtime_db.claim_next_wnacg_task()
-        await wnacg._run_one(task)
+        asyncio.run(wnacg._run_one(task))
         row = runtime_db.get_wnacg_task(500)
         self.assertEqual(row["status"], runtime_db.WNACG_DONE)
         self.assertEqual(row["size_bytes"], 2048)
@@ -249,7 +250,7 @@ class WorkerFlowTest(_DbCase):
         self.assertEqual(wnacg._cbz_name("a.b.ZIP"), "a.b.cbz")
         self.assertEqual(wnacg._cbz_name("noext"), "noext.cbz")
 
-    async def test_local_dest_lands_cbz_without_115(self):
+    def test_local_dest_lands_cbz_without_115(self):
         """本地落盘（非 /115open 路径）：真实 copy 成 .cbz、不进解压管线、
         通知如实（owner 2026-11-23：wnacg 放 V1/wnacg + zip 改 cbz）。
 
@@ -275,7 +276,7 @@ class WorkerFlowTest(_DbCase):
                                side_effect=fake_download):
             runtime_db.enqueue_wnacg_task(800)
             task = runtime_db.claim_next_wnacg_task()
-            await wnacg._run_one(task)
+            asyncio.run(wnacg._run_one(task))
             row = runtime_db.get_wnacg_task(800)
             self.assertEqual(row["status"], runtime_db.WNACG_DONE,
                              row.get("error") or "")
@@ -288,11 +289,12 @@ class WorkerFlowTest(_DbCase):
                                  for r in runtime_db.list_extract_tasks(
                                      limit=20)),
                              "本地落盘不进 /115x 解压管线")
-            self.assertFalse(os.path.exists(local_zip), "暂存已清")
+            self.assertFalse(os.path.exists(
+                os.path.join(self.staging, "wnacg", "x.zip")), "暂存已清")
             # 同名同尺寸已在 → 跳拷贝（重试不重写好文件）
             with open(landed, "wb") as f:
                 f.write(b"y" * size)
-            await wnacg._run_one(task)
+            asyncio.run(wnacg._run_one(task))
             with open(landed, "rb") as f:
                 self.assertEqual(f.read(1), b"y", "已存在的文件不得被重写")
 
@@ -334,13 +336,13 @@ class WorkerFlowTest(_DbCase):
         self.assertEqual(calls["n"], 1, "404 是永久事实，不重试")
         self.assertIn("不存在", str(ctx.exception))
 
-    async def test_fail_marks_retryable(self):
+    def test_fail_marks_retryable(self):
         with mock.patch.object(
                 wnacg, "fetch_album_info_blocking",
                 side_effect=RuntimeError("下载页请求失败：x")):
             runtime_db.enqueue_wnacg_task(600)
             task = runtime_db.claim_next_wnacg_task()
-            await wnacg._run_one(task)
+            asyncio.run(wnacg._run_one(task))
         row = runtime_db.get_wnacg_task(600)
         self.assertEqual(row["status"], runtime_db.WNACG_PENDING)
         self.assertIn("下载页请求失败", row["error"])
