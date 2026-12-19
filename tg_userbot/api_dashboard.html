@@ -1057,8 +1057,11 @@ async function loadPD() {
 async function pdCancel(tag, link) {
   if (!confirm("取消 " + tag + "？已下载的部分保留，云端中转会清掉。")) return;
   try {
+    // 2026-12-19 修复：此前把 tag 又拼成 /l/<tag>（pd-xxx → /l/pd-xxx），
+    // 服务端当新 tag → daemon 404 → 面板报「执行失败」。用任务原始 link。
     const d = await api("/api/action/pd_cancel", {method:"POST",
-      body: JSON.stringify({link: "https://pixeldrain.com/l/" + tag})});
+      body: JSON.stringify({link: link || ("https://pixeldrain.com/l/" + tag),
+                            tag: tag})});
     showResult(!!d.ok, d.ok ? "已取消：" + tag + "（巡检不会复活它）"
                             : (d.error || "失败"));
     loadPD();

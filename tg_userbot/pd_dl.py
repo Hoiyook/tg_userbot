@@ -378,12 +378,25 @@ def _local_progress(tag):
         'active': alive,
     }
 
+def _cancel_target(link):
+    """取消/清理的 daemon 载荷：裸 tag 直接用；旧面板把 tag 拼成
+    /l/pd-XXXX 的错误形态也纠正回 tag（2026-12-19 面板取消 500 根因）。"""
+    s = str(link or '').strip()
+    if is_pd_tag(s):
+        return {'tag': s}
+    m = re.match(r'^https?://pixeldrain\.com/l/(pd-(?:f-|misc-)?[A-Za-z0-9]+)/?$', s)
+    if m:
+        return {'tag': m.group(1)}
+    return {'link': s}
+
+
 def api_cancel(link):
     """取消运行中的直链任务：daemon 侧标 done + 杀进程树（巡检不再
     复活），再清云端中转。三步结果都带回来给面板。"""
     out = {'link': link}
+    payload = _cancel_target(link)
     try:
-        d = _daemon_api('POST', '/cancel', {'link': link})
+        d = _daemon_api('POST', '/cancel', payload)
         out['cancel'] = d
         out['ok'] = bool(d.get('ok'))
     except DaemonError as e:
@@ -391,7 +404,7 @@ def api_cancel(link):
     except OSError as e:
         return {'ok': False, 'error': f'pd_daemon 不可达: {e}', **out}
     try:
-        out['clean'] = _daemon_api('POST', '/clean', {'link': link})
+        out['clean'] = _daemon_api('POST', '/clean', payload)
     except (OSError, DaemonError) as e:
         out['clean'] = {'ok': False, 'error': str(e)}   # 已取消，清理失败不掩盖
     return out

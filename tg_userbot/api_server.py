@@ -1556,9 +1556,9 @@ async def handle_action(request):
 
         if name == "pd_cancel":
             from . import pd_dl
-            link = str(body.get("link") or "").strip()
+            link = str(body.get("link") or body.get("tag") or "").strip()
             if not link:
-                return _json({"ok": False, "error": "缺少 link"}, 400)
+                return _json({"ok": False, "error": "缺少 link 或 tag"}, 400)
             d = pd_dl.api_cancel(link)
             return _json(d, 200 if d.get("ok") else 500)
         if name == "pd_notify":

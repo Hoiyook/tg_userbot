@@ -369,6 +369,30 @@ class CancelTest(unittest.TestCase):
         self.assertIn("/clean", [c[1] for c in calls],
                       "取消后必须跟一次中转清理")
 
+    def test_cancel_with_bare_tag_or_wrong_link_prefix(self):
+        """面板旧 JS 把 tag 拼成 /l/pd-xxx（503 实测）→ 归一成 tag 再调 daemon。"""
+        bodies = []
+
+        def fake_daemon(method, path, body=None, timeout=8):
+            bodies.append((path, body))
+            if path == "/cancel":
+                return {"ok": True, "cancelled": "pd-ZLovwoNW"}
+            return {"ok": True, "cleaned": "pd-ZLovwoNW"}
+
+        with mock.patch.object(pd_dl, "_daemon_api", side_effect=fake_daemon):
+            d1 = pd_dl.api_cancel("https://pixeldrain.com/l/pd-ZLovwoNW")
+            d2 = pd_dl.api_cancel("pd-ZLovwoNW")
+            d3 = pd_dl.api_cancel("https://pixeldrain.com/l/ZLovwoNW")
+        self.assertTrue(d1["ok"])
+        self.assertTrue(d2["ok"])
+        self.assertTrue(d3["ok"])
+        self.assertEqual(bodies[0], ("/cancel", {"tag": "pd-ZLovwoNW"}))
+        self.assertEqual(bodies[1], ("/clean", {"tag": "pd-ZLovwoNW"}))
+        self.assertEqual(bodies[2], ("/cancel", {"tag": "pd-ZLovwoNW"}))
+        self.assertEqual(bodies[3], ("/clean", {"tag": "pd-ZLovwoNW"}))
+        self.assertEqual(bodies[4], ("/cancel",
+                         {"link": "https://pixeldrain.com/l/ZLovwoNW"}))
+
     def test_daemon_down_reports(self):
         with mock.patch.object(pd_dl, "_daemon_api",
                                side_effect=OSError("refused")):
