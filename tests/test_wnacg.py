@@ -133,6 +133,113 @@ class DbLifecycleTest(_DbCase):
         self.assertFalse(runtime_db.release_wnacg_task(999))
 
 
+class SubcommandFormTest(_DbCase):
+    """子命令的两种写法必须等效（2026-12-20）。
+
+    指令入口 commands._canonical_command 把映射表内的「/wnacg del N」统一
+    改写成下划线标准形「/wnacg_del N」——处理器在线上收到的**永远**是
+    下划线形。此前 command_reply 只按空白切：`_del` 粘在命令头上被丢掉，
+    正文只剩 aid → 落进「发地址入队」分支，回「已在队列」而任务原样留着，
+    指令台账还记 SUCCESS（owner 对同一任务点了 4 次删除都没删掉）。
+    retry / stop / start 同理全失效。旧测试只拿空格形直接调 command_reply，
+    绕开了入口改写，所以一直是绿的。"""
+
+    AID = 405755
+
+    def _failed(self, aid=AID, title="标题"):
+        runtime_db.delete_wnacg_task(aid)
+        runtime_db.enqueue_wnacg_task(aid, title)
+        runtime_db.claim_next_wnacg_task()
+        with mock.patch.object(config, "WNACG_MAX_ATTEMPTS", 1):
+            runtime_db.fail_wnacg_task(aid, "TypeError: expected str", max_attempts=1)
+        self.assertEqual(runtime_db.get_wnacg_task(aid)["status"],
+                         runtime_db.WNACG_FAILED)
+
+    def test_entry_rewrites_space_form_to_underscore(self):
+        """入口改写是既定设计（下划线为标准形）——处理器必须认它。"""
+        from tg_userbot import commands
+        canon = commands._canonical_command
+        self.assertEqual(canon("/wnacg del 405755"), "/wnacg_del 405755")
+        self.assertEqual(canon("/wnacg retry all"), "/wnacg_retry all")
+        self.assertEqual(canon("/wnacg stop"), "/wnacg_stop")
+        self.assertEqual(canon("/wnacg start"), "/wnacg_start")
+
+    def test_del_removes_task_in_every_form(self):
+        for form in ("/wnacg del {aid}", "/wnacg_del {aid}",
+                     "/wnacg_del@bot {aid}", "/wnacg@bot del {aid}"):
+            with self.subTest(form=form):
+                self._failed()
+                out = wnacg.command_reply(form.format(aid=self.AID))
+                self.assertIn(f"已移除 #{self.AID}", out)
+                self.assertNotIn("已在队列", out, "不能当成重新提交这本漫画")
+                self.assertIsNone(runtime_db.get_wnacg_task(self.AID),
+                                  "任务记录必须真的被删掉")
+
+    def test_retry_one_in_both_forms(self):
+        for form in ("/wnacg retry {aid}", "/wnacg_retry {aid}"):
+            with self.subTest(form=form):
+                self._failed()
+                out = wnacg.command_reply(form.format(aid=self.AID))
+                self.assertIn(f"#{self.AID} 已重投", out)
+                self.assertNotIn("认不出", out)
+                self.assertEqual(runtime_db.get_wnacg_task(self.AID)["status"],
+                                 runtime_db.WNACG_PENDING)
+
+    def test_retry_all_in_both_forms(self):
+        for form in ("/wnacg retry all", "/wnacg_retry all"):
+            with self.subTest(form=form):
+                self._failed()
+                self._failed(aid=2)
+                out = wnacg.command_reply(form)
+                self.assertIn("重投 2 本", out)
+                self.assertEqual(runtime_db.get_wnacg_task(self.AID)["status"],
+                                 runtime_db.WNACG_PENDING)
+                self.assertEqual(runtime_db.get_wnacg_task(2)["status"],
+                                 runtime_db.WNACG_PENDING)
+
+    def test_stop_start_in_both_forms(self):
+        for form in ("/wnacg stop", "/wnacg_stop"):
+            with self.subTest(form=form):
+                self.assertIn("已暂停", wnacg.command_reply(form))
+                self.assertTrue(wnacg._PAUSED["paused"])
+        for form in ("/wnacg start", "/wnacg_start"):
+            with self.subTest(form=form):
+                self.assertIn("已恢复", wnacg.command_reply(form))
+                self.assertFalse(wnacg._PAUSED["paused"])
+
+    def test_del_missing_aid_does_not_claim_success(self):
+        """"删除"的回执必须说真话：什么都没删就不能说「已移除」。"""
+        self.assertIsNone(runtime_db.get_wnacg_task(404000))
+        out = wnacg.command_reply("/wnacg_del 404000")
+        self.assertIn("404000", out)
+        self.assertIn("不存在", out)
+        self.assertNotIn("已移除", out)
+
+    def test_through_real_command_entry(self):
+        """走真实入口（面板 /api/cmd 与 bot 对话是同一条路）：空格形 →
+        _canonical_command 改写 → 分发 → 真的删掉。只测处理器的下划线形
+        不够——入口怎么改写、分发按什么前缀，都只有这条路能钉住。"""
+        from tg_userbot import commands
+
+        class _Ev:
+            def __init__(self):
+                self.replies = []
+
+            async def reply(self, text, **kw):
+                self.replies.append(text)
+
+        self._failed()
+        ev = _Ev()
+        handled = asyncio.run(
+            commands.handle_command(ev, f"/wnacg del {self.AID}"))
+        self.assertTrue(handled)
+        out = "\n".join(ev.replies)
+        self.assertIn(f"已移除 #{self.AID}", out)
+        self.assertNotIn("已在队列", out)
+        self.assertIsNone(runtime_db.get_wnacg_task(self.AID),
+                          "任务记录必须真的被删掉")
+
+
 class CommandTest(_DbCase):
     def test_enqueue_by_url(self):
         text = wnacg.command_reply(

@@ -456,11 +456,24 @@ def _status_text():
 
 
 def command_reply(cmd_text):
-    """/wnacg 命令入口（同步返回文本）。"""
+    """/wnacg 命令入口（同步返回文本）。
+
+    子命令认下划线标准形与空格形两种头（/wnacg_del N、/wnacg del N）：
+    指令入口的 commands._canonical_command 会把空格形统一改写成下划线形
+    （映射表 _COMMAND_SUBS），线上实际进来的**只有** /wnacg_del N。
+    2026-12-20 前这里只按空白切：`_del` 粘在命令头上被丢掉、正文只剩
+    aid → 落进「发地址入队」分支——已有的回「已在队列」、不存在的反而
+    **新入队**，任务记录原样留着，指令台账还记 SUCCESS（owner 对同一任务
+    点了 4 次删除都没删掉）。retry / stop / start 同理全失效。"""
     raw = str(cmd_text or "").strip()
-    # 剥命令头（/wnacg 或 /wnacg_xxx 形态），body 为空 = 状态视图
+    # 剥命令头（/wnacg、/wnacg@bot、/wnacg_xxx 均可），body 为空 = 状态视图
     parts = raw.split(None, 1)
     body = parts[1].strip() if len(parts) > 1 else ""
+    cmd = parts[0].split("@")[0].lower() if parts else ""
+    if cmd.startswith("/wnacg_"):
+        # 下划线标准形：子命令粘在命令头上 → 还原成「子命令 + 正文」，
+        # 与空格形走同一条解析（与 /115x、/asmr 的处理一致）
+        body = " ".join(x for x in (cmd[len("/wnacg_"):], body) if x)
     low = body.lower()
     if not body:
         return _status_text()
@@ -484,6 +497,9 @@ def command_reply(cmd_text):
     if head.lower() == "del":
         if not rest.isdigit():
             return f"{TEXT_PREFIX} 用法：/wnacg del <aid>"
+        # 回执说真话：没有这条记录就不能回「已移除」
+        if not runtime_db.get_wnacg_task(int(rest)):
+            return f"{TEXT_PREFIX} #{rest} 不存在（无需移除）"
         runtime_db.delete_wnacg_task(int(rest))
         return f"{TEXT_PREFIX} 🗑 已移除 #{rest}"
     aid = parse_wnacg_ref(head)
