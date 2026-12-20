@@ -274,11 +274,33 @@ def _is_env_failure(exc):
 # ============================================================
 # 领取 / 释放
 # ============================================================
+def _capped_authors():
+    """在途帖数达到单作者上限的作者集合
+    （config.PAWCHIVE_MAX_INFLIGHT_PER_AUTHOR，0 = 关闭）。
+
+    在途数按 _INFLIGHT 里的帖子 id 现查作者并计数——不另记平行账本：
+    _INFLIGHT 有 5 处清理点，2026-09-18 漏清一处就是并发槽死锁。"""
+    cap = int(getattr(config, "PAWCHIVE_MAX_INFLIGHT_PER_AUTHOR", 0) or 0)
+    if cap <= 0 or not _INFLIGHT:
+        return set()
+    try:
+        counts = runtime_db.pawchive_inflight_creator_counts(
+            sorted(_INFLIGHT))
+    except runtime_db.DbUnavailable as e:
+        logger.warning(f"🐾 在途帖按作者计数失败（本轮不设上限）：{e}")
+        return set()
+    return {cid for cid, n in counts.items() if n >= cap}
+
+
 def claim_next_post():
     """领一条 PENDING 帖子；暂停中 / 无任务 / DB 不可用返回 None。
 
     暂停作者（paw_paused_authors.json）在 SQL 层排除：其 PENDING 帖保留在库
-    但不再被领取（2026-12-17）。"""
+    但不再被领取（2026-12-17）。
+
+    单作者在途上限（2026-12-20 owner：总量 8 时单作者最多 3 个）：触顶的
+    作者先让位——先试着领别的作者的帖；别的作者没有可领的帖时，闲置名额
+    借回给触顶作者（不浪费带宽）。领取顺序本身仍是按 id 先来后到。"""
     if _PAUSED:
         return None
     try:
@@ -286,9 +308,13 @@ def claim_next_post():
         paused = pawchive.paused_author_ids()
     except Exception:
         paused = set()
+    capped = _capped_authors()
     try:
         post = runtime_db.claim_next_pawchive_post(
-            exclude_creator_ids=paused or None)
+            exclude_creator_ids=(paused | capped) or None)
+        if post is None and capped:
+            post = runtime_db.claim_next_pawchive_post(
+                exclude_creator_ids=paused or None)
     except runtime_db.DbUnavailable as e:
         logger.error(f"🐾 领取帖子失败（数据库不可用），本轮跳过：{e}")
         return None
@@ -1567,9 +1593,12 @@ async def worker_loop():
     单帖串行是 2026-09-16「一帖几小时」抱怨的根因之一：几百个文件的帖子
     逐个爬，并发池吃不满。多帖在途让信号量始终有多路流在跑。
     """
+    cap = int(getattr(config, "PAWCHIVE_MAX_INFLIGHT_PER_AUTHOR", 0) or 0)
     logger.info(
         f"🐾 Pawchive worker 已启动（内置并发下载器，多帖并发 ≤"
-        f"{config.PAWCHIVE_MAX_INFLIGHT_POSTS}，轮询 "
+        f"{config.PAWCHIVE_MAX_INFLIGHT_POSTS}"
+        + (f"（单作者在途 ≤ {cap}，触顶让位、闲置借回）" if cap > 0 else "")
+        + f"，轮询 "
         f"{config.PAWCHIVE_WORKER_POLL_SECONDS}s，租约 "
         f"{config.PAWCHIVE_LEASE_SECONDS}s，磁盘保护线 "
         f"{config.PAWCHIVE_MIN_FREE_GB}GB，与 /thread 共享并发池）")

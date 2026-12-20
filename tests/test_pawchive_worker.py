@@ -536,6 +536,73 @@ class InflightCleanupTest(_WorkerDbTestCase):
         self.assertEqual(len(worker._INFLIGHT), 4)
 
 
+class WorkerLoopAuthorCapTest(_WorkerDbTestCase):
+    """主循环 × 单作者在途上限（2026-12-20 owner：总量 8 时单作者最多
+    3 个）：真 worker_loop 跑几拍，名额应填成「A 先占 3、B 的 2 帖上、
+    剩下 3 个借回 A」；上限关闭时则回到 A 一家占满。"""
+
+    def setUp(self):
+        super().setUp()
+        for attr, value in (("PAWCHIVE_MAX_INFLIGHT_PER_AUTHOR", 3),
+                            ("PAWCHIVE_WORKER_POLL_SECONDS", 0.02)):
+            p = mock.patch.object(config, attr, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    async def _run_loop_until_full(self, started):
+        """跑真实 worker_loop 直到名额填满（或超时），返回在途数。"""
+        gate = asyncio.Event()
+
+        async def hang(post):                 # 帖子挂住不结束 → 名额占住
+            started.append(post["creator_id"])
+            await gate.wait()
+
+        with mock.patch.object(worker, "_spawn_post", new=hang), \
+                mock.patch.object(worker, "recover_expired"), \
+                mock.patch.object(worker, "_auto_requeue_429",
+                                  new=mock.AsyncMock()), \
+                mock.patch.object(worker, "_net_ok_cached", return_value=True):
+            task = asyncio.create_task(worker.worker_loop())
+            try:
+                for _ in range(500):
+                    if len(worker._INFLIGHT) >= int(
+                            config.PAWCHIVE_MAX_INFLIGHT_POSTS):
+                        break
+                    await asyncio.sleep(0.01)
+                await asyncio.sleep(0.1)      # 再让几拍：确认不会超领
+                return len(worker._INFLIGHT)
+            finally:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+                gate.set()
+                await asyncio.sleep(0)
+
+    async def test_loop_caps_one_author_and_fills_the_rest(self):
+        runtime_db.enqueue_pawchive_posts("patreon", "A", "Alpha", [
+            _post(str(i)) for i in range(1, 31)])
+        runtime_db.enqueue_pawchive_posts("patreon", "B", "Beta", [
+            _post(f"b{i}") for i in range(1, 3)])
+        started = []
+        self.assertEqual(await self._run_loop_until_full(started), 8)
+        self.assertEqual(started[:5], ["A", "A", "A", "B", "B"],
+                         "A 到 3 个就让位，B 的帖先上")
+        self.assertEqual({c: started.count(c) for c in set(started)},
+                         {"A": 6, "B": 2}, "B 没帖后闲置名额借回 A")
+
+    async def test_loop_without_cap_lets_one_author_take_everything(self):
+        runtime_db.enqueue_pawchive_posts("patreon", "A", "Alpha", [
+            _post(str(i)) for i in range(1, 31)])
+        runtime_db.enqueue_pawchive_posts("patreon", "B", "Beta", [
+            _post(f"b{i}") for i in range(1, 3)])
+        started = []
+        with mock.patch.object(config, "PAWCHIVE_MAX_INFLIGHT_PER_AUTHOR", 0):
+            self.assertEqual(await self._run_loop_until_full(started), 8)
+        self.assertEqual(started, ["A"] * 8, "关闭上限 = 原行为：B 被 A 挤掉")
+
+
 class PauseResumeTest(_WorkerDbTestCase):
 
     async def test_pause_blocks_claim(self):

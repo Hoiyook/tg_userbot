@@ -336,5 +336,100 @@ class RemoveScannedAuthorTest(_DbCase):
                          ("remove_author", "B"))
 
 
+class PerAuthorInflightCapTest(_DbCase):
+    """单作者在途上限（2026-12-20 owner：总量 8 个在途名额时，单个作者最多
+    占 3 个，其余留给别的作者）。
+
+    领取顺序仍是按 id 先来后到，只多一条规则：触顶的作者先让位——别的
+    作者有帖可领时，下一个名额给别的作者；别的作者无帖可领时，闲置名额
+    借回给触顶作者（不浪费带宽）。在途数按 _INFLIGHT 里的帖子 id 现查，
+    不另记平行账本（2026-09-18 漏清一处 _INFLIGHT 就是并发槽死锁）。
+    """
+
+    def setUp(self):
+        super().setUp()
+        for target, attr, value in (
+                (config, "PAWCHIVE_MAX_INFLIGHT_PER_AUTHOR", 3),
+                (pawchive_worker, "_PAUSED", False)):
+            p = mock.patch.object(target, attr, value)
+            p.start()
+            self.addCleanup(p.stop)
+        pawchive_worker._INFLIGHT.clear()
+        self.addCleanup(pawchive_worker._INFLIGHT.clear)
+
+    def _claim(self, n):
+        return [pawchive_worker.claim_next_post() for _ in range(n)]
+
+    @staticmethod
+    def _creators(posts):
+        return [p["creator_id"] for p in posts if p is not None]
+
+    @staticmethod
+    def _ten(prefix=""):
+        return [f"{prefix}{i}" for i in range(1, 11)]
+
+    def test_inflight_counts_by_creator(self):
+        self.enqueue("A", "Alpha", ["1", "2", "3"])
+        self.enqueue("B", "Beta", ["4", "5"])
+        a1 = runtime_db.find_pawchive_posts_by_post_id("1")[0]["id"]
+        a3 = runtime_db.find_pawchive_posts_by_post_id("3")[0]["id"]
+        b4 = runtime_db.find_pawchive_posts_by_post_id("4")[0]["id"]
+        self.assertEqual(runtime_db.pawchive_inflight_creator_counts(
+            [a1, a3, b4]), {"A": 2, "B": 1})
+        self.assertEqual(
+            runtime_db.pawchive_inflight_creator_counts([]), {})
+        self.assertEqual(
+            runtime_db.pawchive_inflight_creator_counts([99999999]), {})
+
+    def test_author_yields_slots_after_three(self):
+        self.enqueue("A", "Alpha", self._ten())
+        self.enqueue("B", "Beta", ["b1", "b2"])
+        self.assertEqual(self._creators(self._claim(8)),
+                         ["A", "A", "A", "B", "B", "A", "A", "A"])
+
+    def test_borrowed_slots_go_back_to_others_first(self):
+        self.enqueue("A", "Alpha", self._ten())
+        self.assertEqual(self._creators(self._claim(8)), ["A"] * 8,
+                         "没有别的作者时闲置名额全部借给 A")
+        self.enqueue("B", "Beta", ["b1", "b2"])
+        for row in sorted(pawchive_worker._INFLIGHT)[:2]:
+            pawchive_worker.release_inflight(row)        # 两帖下完，腾出名额
+        self.assertEqual(self._creators(self._claim(2)), ["B", "B"],
+                         "腾出的名额先给等着的 B，而不是继续给 A")
+
+    def test_author_alone_uses_every_slot(self):
+        # 总名额由 worker_loop 管；这里验证的是上限规则不会饿死独跑的作者
+        self.enqueue("A", "Alpha", self._ten())
+        self.assertEqual(self._creators(self._claim(9)), ["A"] * 9)
+
+    def test_two_big_authors_split_then_oldest_borrows(self):
+        self.enqueue("A", "Alpha", self._ten())
+        self.enqueue("B", "Beta", self._ten("b"))
+        self.assertEqual(self._creators(self._claim(8)),
+                         ["A", "A", "A", "B", "B", "B", "A", "A"])
+
+    def test_finishing_a_post_lifts_the_cap(self):
+        self.enqueue("A", "Alpha", self._ten())
+        self.enqueue("B", "Beta", ["b1", "b2"])
+        got = self._claim(3)
+        pawchive_worker.release_inflight(got[0]["id"])    # 一帖完成，回到 PENDING
+        self.assertEqual(self._creators(self._claim(1)), ["A"],
+                         "A 在途降到 2，不再触顶 → 按 id 仍先领 A 最老的那帖")
+
+    def test_cap_zero_disables_the_rule(self):
+        self.enqueue("A", "Alpha", self._ten())
+        self.enqueue("B", "Beta", ["b1"])
+        with mock.patch.object(config, "PAWCHIVE_MAX_INFLIGHT_PER_AUTHOR", 0):
+            self.assertEqual(self._creators(self._claim(5)), ["A"] * 5)
+
+    def test_counting_failure_does_not_block_claiming(self):
+        self.enqueue("A", "Alpha", self._ten())
+        self._claim(3)
+        with mock.patch.object(
+                runtime_db, "pawchive_inflight_creator_counts",
+                side_effect=runtime_db.DbUnavailable("库忙")):
+            self.assertEqual(self._creators(self._claim(1)), ["A"])
+
+
 if __name__ == "__main__":
     unittest.main()

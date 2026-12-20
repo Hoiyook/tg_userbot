@@ -423,6 +423,10 @@ ORIGIN_FAILURES_FILE = os.path.join(RUNTIME_DIR, "origin_failures.jsonl")
 PAWCHIVE_PANEL_INTERVAL_SECONDS = 5
 # 多帖并发：worker 同时处理的帖子数上限（帖内文件并发仍由 /thread 信号量总控）
 PAWCHIVE_MAX_INFLIGHT_POSTS = 8  # 4→8（2026-09-18：CDN 每 53s 掐断流，更多并发流摊平吞吐）
+# 单作者在途上限（2026-12-20 owner：总量 8 时单个作者最多占 3 个，其余留给
+# 别的作者）。触顶的作者让位——别的作者有帖可领时下一个名额给别的作者；
+# 别的作者无帖可领时闲置名额借回，不浪费带宽。0 = 关闭。
+PAWCHIVE_MAX_INFLIGHT_PER_AUTHOR = 3
 # 429 限流感知（2026-09-28 巡检：Falling Sakee 海量图集触发站点限流）
 # 429 是暂时性的——等 60s 再试不烧重试额度；仅 429 失败的帖子定期自动重投
 PAWCHIVE_429_WAIT_SECONDS = 60
