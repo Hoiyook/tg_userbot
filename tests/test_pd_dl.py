@@ -5,15 +5,21 @@ daemon 交互全部 mock（_daemon_api / urllib），绝不真发请求。覆盖
 - command_reply：start 成功 / already_running / daemon 不可达提示 /
   /pdst 单任务与全部 / /pdclean / 未知子命令 / 裸 /pd 列任务；
 - tag_of：/l/ /file/ /u/ 与非法输入；
+- 合集里选文件（#item=下标）：链接原样送达 daemon、回执显示文件名/大小/tag、
+  daemon 拒绝时报原因、#item 链接禁止 /pdclean；
 - api_* 薄封装：透传与 OSError 收口成 ok=False。
 跑法：
     .venv/bin/python -m unittest tests.test_pd_dl -v
 """
+import asyncio
+import io
+import json
 import sys
 import os
 import shutil
 import tempfile
 import unittest
+import urllib.error
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -212,6 +218,177 @@ class CommandReplyTest(unittest.IsolatedAsyncioTestCase):
                                return_value={}):
             out = await pd_dl.command_reply('/pd_nope x')
         self.assertIn('未知子命令', out)
+
+
+class ItemLinkTest(unittest.IsolatedAsyncioTestCase):
+    """合集里选文件（/l/<合集ID>#item=下标，2026-12-20）。
+
+    下标换算成文件 ID 在 daemon /start 里做（经代理查清单）；这里只管：
+    链接原样送达 daemon、回执把 daemon 解析出的文件名 / 大小 / 任务 tag
+    摆出来、daemon 拒绝时（下标越界等）报原因而不是抛异常。"""
+
+    LINK = 'https://pixeldrain.com/l/gUFTUB4j#item=15'
+    ITEM = {'item': 15, 'id': 'H389KTgs', 'name': '2026-05-#28.5.part2.rar',
+            'size': 2608008828, 'tag': 'pd-f-H389KTgs',
+            'dest': '/Volumes/V1/pixeldrain/tthanabi/26.1-26.5',
+            'status': 'started'}
+    ITEM2 = {'item': 14, 'id': 'HCcJrNMy', 'name': '2026-05-#28.5.part1.rar',
+             'size': 4294967296, 'tag': 'pd-f-HCcJrNMy',
+             'dest': '/Volumes/V1/pixeldrain/tthanabi/26.1-26.5',
+             'status': 'queued'}
+
+    def _resp(self, *resolved):
+        total = sum(r['size'] for r in resolved)
+        return {'status': 'items', 'tag': resolved[0]['tag'],
+                'tags': [r['tag'] for r in resolved],
+                'list_title': 'TTHanabi 2601~2605 (18 files)',
+                'count': len(resolved), 'total_size': total,
+                'resolved': list(resolved)}
+
+    async def test_link_and_dest_reach_daemon_intact(self):
+        with mock.patch.object(pd_dl, '_daemon_api',
+                               return_value=self._resp(self.ITEM)) as m:
+            out = await pd_dl.command_reply(
+                '/pd ' + self.LINK + ' tthanabi/26.1-26.5')
+        body = m.call_args[0][2]
+        self.assertEqual(body['link'], self.LINK, '#item= 片段必须原样送达 daemon')
+        self.assertEqual(body['dest'],
+                         config.PD_DOWNLOAD_ROOT + '/tthanabi/26.1-26.5')
+
+    async def test_single_item_receipt_shows_file_name_size_tag(self):
+        with mock.patch.object(pd_dl, '_daemon_api',
+                               return_value=self._resp(self.ITEM)):
+            out = await pd_dl.command_reply('/pd ' + self.LINK)
+        self.assertIn('#15', out)                        # 回显选中下标
+        self.assertIn('2026-05-#28.5.part2.rar', out)    # 下标换算出的文件名
+        self.assertIn('2.43GB', out)
+        self.assertIn('TTHanabi 2601~2605', out)         # 来自哪个合集
+        self.assertIn('已开始', out)
+        self.assertIn('pd-f-H389KTgs', out)
+        self.assertIn('目录: /Volumes/V1/pixeldrain/tthanabi/26.1-26.5', out)
+        self.assertIn('/pdst pd-f-H389KTgs', out)
+
+    async def test_multi_select_receipt_lists_every_file(self):
+        with mock.patch.object(pd_dl, '_daemon_api',
+                               return_value=self._resp(self.ITEM2, self.ITEM)):
+            out = await pd_dl.command_reply(
+                '/pd https://pixeldrain.com/l/gUFTUB4j#item=14,15 x')
+        self.assertIn('2 个文件', out)
+        self.assertIn('6.43GB', out)
+        self.assertIn('2026-05-#28.5.part1.rar', out)
+        self.assertIn('2026-05-#28.5.part2.rar', out)
+        self.assertIn('排队', out)                       # item 14 超出并发 → 排队
+        self.assertIn('pd-f-HCcJrNMy', out)
+        self.assertIn('pd-f-H389KTgs', out)
+        # 多个任务没法用一个 /pdst 概括 → 给裸命令（看全部）
+        self.assertIn('/pdst', out)
+        self.assertNotIn('/pdst pd-f-', out)
+
+    async def test_daemon_rejection_is_reported_not_raised(self):
+        """下标越界 / 合集失效 / 代理不通：daemon 回 400，必须把原因告诉
+        用户，而不是让命令处理炸掉（此前 DaemonError 一路裸抛）。"""
+        err = pd_dl.DaemonError(
+            'daemon 返回 HTTP 400：#item=99 超出范围：合集共 18 个文件（下标 0~17）')
+        err.detail = '#item=99 超出范围：合集共 18 个文件（下标 0~17）'
+        with mock.patch.object(pd_dl, '_daemon_api', side_effect=err):
+            out = await pd_dl.command_reply('/pd ' + self.LINK)
+        self.assertIn('❌', out)
+        self.assertIn('超出范围', out)
+        self.assertIn('0~17', out)
+        self.assertNotIn('HTTP 400', out)               # 给人看原因，不给人看协议细节
+
+    async def test_plain_bad_link_rejection_reported_too(self):
+        err = pd_dl.DaemonError('daemon 返回 HTTP 400：需要 pixeldrain 链接')
+        err.detail = '需要 pixeldrain 链接'
+        with mock.patch.object(pd_dl, '_daemon_api', side_effect=err):
+            out = await pd_dl.command_reply('/pd 随便什么')
+        self.assertIn('❌', out)
+        self.assertIn('需要 pixeldrain 链接', out)
+
+    async def test_item_start_allows_time_for_list_lookup(self):
+        """daemon 要先经代理查一次清单才能换算下标——默认 8 秒偏紧。"""
+        with mock.patch.object(pd_dl, '_daemon_api',
+                               return_value=self._resp(self.ITEM)) as m:
+            await pd_dl.command_reply('/pd ' + self.LINK)
+        self.assertEqual(m.call_args.kwargs.get('timeout'), 30)
+        with mock.patch.object(pd_dl, '_daemon_api',
+                               return_value={'status': 'started', 'tag': 'pd-x'}) as m:
+            await pd_dl.command_reply('/pd https://pixeldrain.com/l/abc')
+        self.assertNotIn('timeout', m.call_args.kwargs, '普通链接维持默认超时')
+
+    def test_api_start_daemon_error_is_ok_false(self):
+        err = pd_dl.DaemonError('daemon 返回 HTTP 400：x')
+        err.detail = 'x'
+        with mock.patch.object(pd_dl, '_daemon_api', side_effect=err):
+            d = pd_dl.api_start(self.LINK)
+        self.assertFalse(d['ok'])
+        self.assertEqual(d['error'], 'x')
+
+    def test_api_start_item_uses_long_timeout(self):
+        with mock.patch.object(pd_dl, '_daemon_api',
+                               return_value=self._resp(self.ITEM)) as m:
+            self.assertTrue(pd_dl.api_start(self.LINK)['ok'])
+        self.assertEqual(m.call_args.kwargs.get('timeout'), 30)
+
+    def test_pdclean_refuses_item_link(self):
+        """#item 链接对应的是若干 pd-f-<文件ID> 任务；按合集 tag 去清会误删
+        同合集整合集下载任务的云端中转（分块全丢、从头重下）。必须拒绝并指路。"""
+        with mock.patch.object(pd_dl, '_daemon_api') as m:
+            out = pd_dl.clean_reply(self.LINK)
+            d = pd_dl.api_clean(self.LINK)
+        m.assert_not_called()
+        self.assertIn('❌', out)
+        self.assertIn('pd-f-', out)
+        self.assertFalse(d['ok'])
+        self.assertIn('pd-f-', d['error'])
+
+    def test_tag_of_item_link_is_not_the_list_tag(self):
+        """选中的文件属于哪个 pd-f-<文件ID> 任务只有 daemon 查完清单才知道：
+        本地绝不能把它折叠成合集 tag。非 #item 的片段照常剥掉。"""
+        self.assertEqual(pd_dl.tag_of(self.LINK), '')
+        self.assertEqual(pd_dl.tag_of('https://pixeldrain.com/l/gUFTUB4j#'), 'pd-gUFTUB4j')
+        self.assertEqual(pd_dl.tag_of('https://pixeldrain.com/l/gUFTUB4j#foo'), 'pd-gUFTUB4j')
+
+    async def test_jobs_listing_shows_file_name(self):
+        """裸 /pd 列任务：pd-f-<ID> 本身看不出是哪个文件，带上 daemon 记的文件名。"""
+        jobs = {'pd-f-H389KTgs': {'alive': True, 'dest': '/d', 'started': 'x',
+                                  'name': '2026-05-#28.5.part2.rar'},
+                'pd-abc': {'alive': False, 'dest': '/d', 'started': 'y'}}
+        with mock.patch.object(pd_dl, '_daemon_api',
+                               return_value={'jobs': jobs}):
+            out = await pd_dl.command_reply('/pd')
+        self.assertIn('pd-f-H389KTgs · 2026-05-#28.5.part2.rar', out)
+        self.assertNotIn('pd-abc ·', out)               # 没有文件名的任务不加装饰
+
+
+class DaemonApiErrorTest(unittest.TestCase):
+    def test_http_error_body_error_field_becomes_message(self):
+        """daemon 的错误应答是 {"error": "…"}：取出来当人话，别把 JSON 甩给用户
+        （还会被 120 字截断——中文原因正好断在半路）。"""
+        payload = json.dumps(
+            {'error': '#item=99 超出范围：合集共 18 个文件（下标 0~17）'},
+            ensure_ascii=False).encode()
+
+        def fake_urlopen(req, timeout=8):
+            raise urllib.error.HTTPError(req.full_url, 400, 'Bad Request', {},
+                                         io.BytesIO(payload))
+
+        with mock.patch.object(pd_dl.urllib.request, 'urlopen', fake_urlopen):
+            with self.assertRaises(pd_dl.DaemonError) as cm:
+                pd_dl._daemon_api('POST', '/start', {'link': 'x'})
+        self.assertEqual(cm.exception.detail,
+                         '#item=99 超出范围：合集共 18 个文件（下标 0~17）')
+        self.assertIn('HTTP 400', str(cm.exception))    # 既有格式不变
+
+    def test_http_error_non_json_body_kept_raw(self):
+        def fake_urlopen(req, timeout=8):
+            raise urllib.error.HTTPError(req.full_url, 404, 'NF', {},
+                                         io.BytesIO(b'unknown'))
+        with mock.patch.object(pd_dl.urllib.request, 'urlopen', fake_urlopen):
+            with self.assertRaises(pd_dl.DaemonError) as cm:
+                pd_dl._daemon_api('POST', '/cancel', {'link': 'x'})
+        self.assertEqual(str(cm.exception), 'daemon 返回 HTTP 404：unknown')
+        self.assertEqual(cm.exception.detail, 'unknown')
 
 
 class ApiWrappersTest(unittest.TestCase):

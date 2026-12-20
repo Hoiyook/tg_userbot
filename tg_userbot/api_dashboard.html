@@ -358,11 +358,11 @@
     <h2>🛰 pixeldrain 直链下载</h2>
     <div class="card">
       <div class="row">
-        <input type="text" id="pdLink" placeholder="链接 [一级/二级目录]，如 https://pixeldrain.com/l/xxxx 电影/2024">
+        <input type="text" id="pdLink" placeholder="链接 [一级/二级目录]，如 https://pixeldrain.com/l/xxxx 电影/2024；合集选文件：链接带 #item=下标">
         <button onclick="pdStart()">开始</button>
         <button class="ghost" onclick="loadPD()">刷新</button>
       </div>
-      <div class="fb" id="pdfb">粘贴链接开始下载；重复开始同一链接是幂等的（自动续传/跳过已中转）。</div>
+      <div class="fb" id="pdfb">粘贴链接开始下载；重复开始同一链接是幂等的（自动续传/跳过已中转）。网页上点开合集里的某个文件，地址栏的 …/l/xxxx#item=N 可直接粘贴（N 从 0 起，支持 #item=14,16-18 多选），每个文件成一个单文件任务。</div>
       <div class="row" style="margin-top:8px">
         <input type="text" id="pdCleanLink" placeholder="要清理云端中转的链接（本地确认完好后再清）">
         <button class="ghost" onclick="pdClean()">清理云端</button>
@@ -1047,6 +1047,8 @@ async function loadPD() {
           esc(String(j.link || "").replace(/'/g, "")) + '\')">✕ 取消</button>'
         : "";
       return '<div class="qrow"><div class="info"><div class="nm">' + st + ' ' + esc(tag) +
+        // 合集里选出的单文件任务（2026-12-20）daemon 记了文件名——pd-f-<ID> 本身看不出是哪个文件
+        (j.name ? ' · ' + esc(j.name) : '') +
         '</div><div class="dt">' + esc(j.dest || "") + ' · 启动 ' + esc(j.started || "?") + '</div>' +
         pdProgressHtml(j.progress) + '</div>' + cancel + '</div>';
     }).join("");
@@ -1093,9 +1095,18 @@ async function pdStart() {
   try {
     const r = await api("/api/pd/start", { method: "POST",
       body: JSON.stringify(dest ? { link, dest } : { link }) });
-    setFb("pdfb", !!r.ok, r.ok ? ("🚀 已开始（" + (r.tag || "") + "）") : ("❌ " + (r.error || "失败")));
+    setFb("pdfb", !!r.ok, r.ok ? pdStartedMsg(r) : ("❌ " + (r.error || "失败")));
     loadPD();
   } catch (e) { setFb("pdfb", false, "❌ " + e); }
+}
+// 启动反馈（2026-12-20）：合集选文件（r.status=items）时 daemon 已把 #item=下标
+// 换算成单文件任务——把每个文件的下标/文件名/大小/任务 tag 摆出来；其余照旧
+function pdStartedMsg(r) {
+  const res = r.resolved || [];
+  if (r.status !== "items" || !res.length) return "🚀 已开始（" + (r.tag || "") + "）";
+  const st = s => s === "queued" ? " ⏳排队" : s === "already_running" ? " ♻️已在下载" : "";
+  return "🚀 " + res.map(x => ["#" + x.item, x.name + "（" + (x.size / 1073741824).toFixed(2) + "GB）",
+    st(x.status).trim(), x.tag].filter(Boolean).join(" ")).join("、");
 }
 async function pdClean() {
   const link = document.getElementById("pdCleanLink").value.trim();

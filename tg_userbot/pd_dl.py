@@ -7,6 +7,10 @@ daemon 不可达时一切指令都回启动提示，绝不抛异常。
 
 命令：
   /pd <链接> [目录]   —— 启动下载（重复调用幂等，按 tag 去重）
+      合集里只下某个文件：/pd <合集链接>#item=下标 [目录]（下标 0 起，与网页
+      地址栏一致；支持多选 #item=14,16-18）。下标换算成文件 ID 在 daemon
+      /start 里做（经代理查清单），这里负责把解析结果（文件名/大小/任务
+      tag）摆进回执（2026-12-20）。
   /pdst [tag]         —— 全部/单任务进度
   /pdclean <链接>     —— 清理云端中转 release
 tag 规则：/l/<id> → pd-<id>；/file/<id>、/u/<id> → pd-f-<id>。
@@ -23,12 +27,19 @@ _PD_DAEMON = 'http://127.0.0.1:8791'
 _START_HINT = ('⚠️ pd_daemon 不可达。启动：cd '
                '~/Documents/Claude/tg_userbot && python3 '
                'pd_daemon.py 所在工作区 && 见工作区 pd_daemon.py')
+# daemon 的 /start 遇到 #item= 链接要先经代理查一次清单（换算下标），默认
+# 8 秒偏紧：慢节点上这边先超时报「不可达」，那边其实已经登记成功。
+_ITEM_START_TIMEOUT = 30
 
 
 class DaemonError(Exception):
     """daemon 可达但应答错误（HTTP 4xx/5xx）。与连不上的 OSError 分开——
     2026-12-01 实测把 daemon 的 404（老进程没有 /cancel 路由）报成
-    "不可达"，误导排查方向。"""
+    "不可达"，误导排查方向。
+
+    detail：应答体 {"error": "…"} 里给人看的原因（2026-12-20）；应答体不是
+    JSON 时是原文前 120 字。回执用它，str(e) 仍是「daemon 返回 HTTP 码：…」。"""
+    detail = ''
 
 
 def _daemon_api(method, path, body=None, timeout=8):
@@ -43,15 +54,29 @@ def _daemon_api(method, path, body=None, timeout=8):
             return json.loads(r.read().decode())
     except urllib.error.HTTPError as e:
         try:
-            detail = e.read().decode()[:120]
+            raw = e.read().decode(errors='replace')
         except Exception:
-            detail = ''
-        raise DaemonError(f"daemon 返回 HTTP {e.code}：{detail}") from e
+            raw = ''
+        detail = raw[:120]
+        try:
+            detail = str(json.loads(raw).get('error') or detail)[:300]
+        except Exception:
+            pass
+        err = DaemonError(f"daemon 返回 HTTP {e.code}：{detail}")
+        err.detail = detail
+        raise err from e
 
 def tag_of(link):
     """链接 → tag，与 daemon norm_tag / pd.sh 同规则（含 /u/ 单文件）。
-    仅测试/展示用——线上 /pd 直传链接给 daemon，由 daemon norm_tag 定 tag。"""
+    仅测试/展示用——线上 /pd 直传链接给 daemon，由 daemon norm_tag 定 tag。
+
+    合集选文件链接（/l/<id>#item=N，2026-12-20）返回 ''：选中的文件属于
+    哪个 pd-f-<文件ID> 任务，只有 daemon 查完清单才知道。本地绝不能把它
+    折叠成合集 tag——/pdclean 会因此删掉同合集整合集任务的云端中转。"""
     link = str(link or '')
+    if _is_item_link(link):
+        return ''
+    link = link.partition('#')[0]        # 非 #item 的片段（如结尾的 #）不影响
     m = link.rsplit('/l/', 1)
     if len(m) == 2:
         return 'pd-' + m[1].split('?')[0].strip()
@@ -69,12 +94,19 @@ def is_pd_command(cmd_text):
 
 
 _PD_TAG_RE = re.compile(r'^pd-(?:f-|misc-)?[A-Za-z0-9]+$')
+_ITEM_RE = re.compile(r'#item=\d')
 
 
 def is_pd_tag(text):
     """裸释放 tag（pd-AbCd1234 / pd-f-i63PDdZL / pd-misc-1a2b3c4d）？
     2026-12-15 owner：忘了链接时直接发 tag 就能清理云端中转。"""
     return bool(_PD_TAG_RE.match(str(text or '').strip()))
+
+
+def _is_item_link(text):
+    """合集选文件链接（/l/<合集ID>#item=下标）？与 daemon item_indices 同样
+    只认「#item=数字」开头。"""
+    return bool(_ITEM_RE.search(str(text or '')))
 
 
 def _tag_or_link(arg):
@@ -85,10 +117,21 @@ def _tag_or_link(arg):
     return tag_of(s) or None
 
 
+def _err_text(e):
+    """DaemonError → 给人看的原因。"""
+    return getattr(e, 'detail', '') or str(e)
+
+
 def clean_reply(arg):
     """清理云端中转（tag 或链接均可）→ 回执文本（绝不上抛）。
 
     daemon 侧做真正的 gh release delete；这里只解析目标与措辞。"""
+    if _is_item_link(arg):
+        # 2026-12-20：#item 链接对应的是若干 pd-f-<文件ID> 单文件任务，本地
+        # 无从得知是哪些；若折叠成合集 tag 去清，会删掉同合集整合集下载
+        # 任务的云端中转（分块全丢、从头重下）。拒绝并指路。
+        return ('❌ 带 #item= 的合集链接不能直接清理（它对应的是单文件任务）。\n'
+                '请用启动回执里的任务 tag：/pdclean pd-f-xxxx')
     tag = _tag_or_link(arg)
     if not tag:
         return (f'❌ 认不出 pd tag 或 pixeldrain 链接：{str(arg)[:60]}\n'
@@ -97,9 +140,18 @@ def clean_reply(arg):
         d = _daemon_api('POST', '/clean', {'tag': tag})
     except OSError:
         return _START_HINT
+    except DaemonError as e:
+        return f'❌ {_err_text(e)}'
     if d.get('ok'):
         return f'🧹 云端中转已清理（{tag}）'
     return f'清理失败（{tag}）：{d.get("error", "未知")}'
+
+
+def _start_timeout(link):
+    """/start 的超时参数：#item 链接要等 daemon 经代理查一次清单 → 放宽；
+    其余维持默认。"""
+    return {'timeout': _ITEM_START_TIMEOUT} if _is_item_link(link) else {}
+
 
 def _fmt_jobs(data):
     jobs = data.get('jobs') or {}
@@ -108,7 +160,38 @@ def _fmt_jobs(data):
     lines = ['📥 pixeldrain 任务：']
     for tag, j in jobs.items():
         alive = '🟢 运行中' if j.get('alive') else '⚪ 已结束'
-        lines.append(f"{alive} {tag}\n   目录: {j.get('dest') or '?'}\n   启动: {j.get('started', '?')}")
+        # 合集里选出的单文件任务（2026-12-20）daemon 记了文件名：pd-f-<ID>
+        # 本身看不出是哪个文件
+        name = f" · {j['name']}" if j.get('name') else ''
+        lines.append(f"{alive} {tag}{name}\n   目录: {j.get('dest') or '?'}\n   启动: {j.get('started', '?')}")
+    return '\n'.join(lines)
+
+
+_ITEM_STATUS_MARK = {'started': '🚀 已开始', 'queued': '⏳ 排队中',
+                     'already_running': '♻️ 已在下载'}
+
+
+def _fmt_items(d):
+    """合集选文件启动的回执（daemon /start 的 status=items 应答）：一行汇总
+    （几个文件、总大小、合集标题），再每个文件一行——下标、文件名、大小、
+    任务 tag、状态。目录各任务相同时列一次；查进度单个给 tag、多个给裸命令。"""
+    res = d.get('resolved') or []
+    gb = lambda size: f"{int(size or 0) / 1073741824:.2f}GB"
+    title = str(d.get('list_title') or '')
+    lines = [f"🎯 合集里选了 {len(res)} 个文件，共 "
+             f"{gb(sum(int(r.get('size') or 0) for r in res))}"
+             + (f"｜{title}" if title else '')]
+    for r in res:
+        mark = _ITEM_STATUS_MARK.get(r.get('status'), str(r.get('status') or ''))
+        lines.append(f"  #{r.get('item')} {r.get('name')}（{gb(r.get('size'))}）"
+                     f" {mark} {r.get('tag')}")
+    dests = {r.get('dest') for r in res if r.get('dest')}
+    if len(dests) == 1:
+        lines.append(f"目录: {dests.pop()}")
+    if len(res) == 1 and res[0].get('tag'):
+        lines.append(f"查进度: /pdst {res[0]['tag']}")
+    else:
+        lines.append('查进度: /pdst（看全部任务）')
     return '\n'.join(lines)
 
 def status_text(tag=None):
@@ -174,7 +257,14 @@ async def command_reply(cmd_text):
                     return f"❌ {err}"
                 if resolved:
                     body['dest'] = resolved
-            d = _daemon_api('POST', '/start', body)
+            try:
+                d = _daemon_api('POST', '/start', body, **_start_timeout(link))
+            except DaemonError as e:
+                # daemon 拒绝（认不出链接 / #item 下标越界 / 合集失效 / 代理
+                # 不通…）→ 把原因告诉用户。2026-12-20 前一路裸抛，命令处理炸掉。
+                return f"❌ {_err_text(e)}"
+            if d.get('status') == 'items':
+                return _fmt_items(d)        # 合集选文件：每个文件一行
             if d.get('status') == 'already_running':
                 return (f"⏳ 该任务已在下载中（{d.get('tag')}）。\n"
                         f"目录: {d.get('dest', '?')}\n查进度: /pdst {d.get('tag')}")
@@ -249,9 +339,12 @@ def api_start(link, dest=None):
         if err:
             return {'ok': False, 'error': err}
         d = _daemon_api('POST', '/start', {'link': link, 'dest': resolved},
-                        timeout=15)
+                        **_start_timeout(link))
         d['ok'] = True
         return d
+    except DaemonError as e:
+        # daemon 拒绝（如 #item 下标越界）→ 原因回给面板，别变成 500
+        return {'ok': False, 'error': _err_text(e)}
     except OSError as e:
         return {'ok': False, 'error': f'pd_daemon 不可达: {e}'}
 
@@ -411,11 +504,17 @@ def api_cancel(link):
 
 
 def api_clean(link):
+    if _is_item_link(link):
+        # 同 clean_reply：#item 链接折叠成合集 tag 会误删整合集任务的云端中转
+        return {'ok': False,
+                'error': '带 #item= 的合集链接请改用任务 tag（pd-f-xxxx，见启动回执）'}
     tag = _tag_or_link(link)
     try:
         payload = {'tag': tag} if tag else {'link': link}
         d = _daemon_api('POST', '/clean', payload)
         d['ok'] = d.get('ok', True)
         return d
+    except DaemonError as e:
+        return {'ok': False, 'error': _err_text(e)}
     except OSError as e:
         return {'ok': False, 'error': f'pd_daemon 不可达: {e}'}
