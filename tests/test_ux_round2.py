@@ -21,6 +21,7 @@ import shutil
 import tempfile
 import time
 import unittest
+import urllib.error
 from unittest import mock
 
 _TMP = tempfile.mkdtemp(prefix="tg_userbot_ux2_test_")
@@ -68,11 +69,66 @@ class _CookieBase(unittest.TestCase):
         return self.loop.run_until_complete(coro)
 
 
-class CookieValidateTest(_CookieBase):
-    """validate_cookie_blocking：结论口径（有效 / 已失效 / 校验失败）。"""
+class _FakeResp:
+    """只有状态行和响应头的假响应：谁调 read() 谁错——校验不许读 body。"""
 
-    def _patch_http(self, fn):
-        return mock.patch.object(pawchive, "_http_get_json", fn)
+    def __init__(self, status=200, ctype="application/json"):
+        self.status = status
+        self.headers = {"Content-Type": ctype}
+
+    def read(self, *a, **kw):
+        raise AssertionError("Cookie 校验不应读取 body（整份收藏列表几 MB、慢滴）")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def close(self):
+        pass
+
+
+class _FakeOpener:
+    """_DIRECT_OPENER 的替身：open() 抛同一个异常，或返回同一个响应。"""
+
+    def __init__(self, outcome):
+        self.outcome = outcome
+        self.calls = []
+
+    def open(self, req, timeout=None):
+        self.calls.append((req.full_url, timeout, req.get_header("Cookie")))
+        if isinstance(self.outcome, BaseException):
+            raise self.outcome
+        return self.outcome
+
+
+def _http_error(code, ctype="application/json"):
+    return urllib.error.HTTPError("https://x/api", code, "err",
+                                  {"Content-Type": ctype}, None)
+
+
+class CookieValidateTest(_CookieBase):
+    """validate_cookie_blocking：结论口径（有效 / 已失效 / 校验失败）。
+
+    2026-12-20 改为**只看响应头**：鉴权结论在响应头里就全了——会话有效
+    200+JSON、失效 401、登录墙 HTML。此前把整份收藏列表读完（几 MB、
+    ~60 KB/s 慢滴、中途停顿），20s 读超时 × 2 次必然失败 → Cookie 明明
+    有效，状态里却常挂「⚠️ Cookie：校验失败」；真实原因在异常消息末尾、
+    又被 60 字符截断丢掉，只剩一个 URL。代价：不再报收藏条数。"""
+
+    def _patch_probe(self, result=None, raise_=None):
+        """探测函数打桩；同时封死 _http_get_json——校验再走整份下载即失败。"""
+        def probe(url, cookie=None, timeout=20, retries=2):
+            if raise_ is not None:
+                raise raise_
+            return result
+
+        def blocked(*a, **kw):
+            raise AssertionError("Cookie 校验不应再走整份下载（_http_get_json）")
+
+        return mock.patch.multiple(pawchive, _http_probe=probe,
+                                   _http_get_json=blocked, create=True)
 
     def test_no_cookie(self):
         with mock.patch.object(config, "PAWCHIVE_COOKIE", ""):
@@ -80,44 +136,123 @@ class CookieValidateTest(_CookieBase):
         self.assertFalse(ok)
         self.assertIn("未配置", detail)
 
-    def test_valid_empty_favs(self):
-        with self._patch_http(lambda url, **kw: []):
+    def test_headers_only_never_reads_body(self):
+        """有效会话的结论来自响应头（200 + JSON），一个字节 body 都不读。"""
+        op = _FakeOpener(_FakeResp(200, "application/json; charset=utf-8"))
+        with mock.patch.object(pawchive, "_DIRECT_OPENER", op):
             ok, detail = pawchive.validate_cookie_blocking()
-        self.assertTrue(ok)
-        self.assertIn("收藏 0 条", detail)
+        self.assertTrue(ok, detail)
+        self.assertEqual(detail, "有效")
+        url, timeout, cookie = op.calls[0]
+        self.assertIn("/api/v1/account/favorites", url)
+        self.assertEqual(cookie, "sessionid=ABC")
+        self.assertGreaterEqual(timeout, 10)
 
-    def test_valid_with_favs(self):
-        with self._patch_http(lambda url, **kw: [{"id": 1}, {"id": 2}]):
+    def test_network_failure_detail_keeps_the_cause(self):
+        """真实原因必须留在结论里——URL 不得再把原因挤出截断窗口。"""
+        err = TimeoutError("The read operation timed out")
+        op = _FakeOpener(err)
+        with mock.patch.object(pawchive, "_DIRECT_OPENER", op), \
+                mock.patch.object(pawchive.time, "sleep", lambda s: None):
             ok, detail = pawchive.validate_cookie_blocking()
-        self.assertTrue(ok)
-        self.assertIn("收藏 2 条", detail)
+        self.assertFalse(ok)
+        self.assertIn("校验失败", detail)
+        self.assertIn("timed out", detail)
+        self.assertNotIn("已失效", detail)
+        self.assertLessEqual(len(op.calls), 2, "重试有界")
 
     def test_http_401_is_invalid(self):
-        def raise_401(url, **kw):
-            raise RuntimeError(f"HTTP 401: {url}")
-        with self._patch_http(raise_401):
+        with self._patch_probe(result=(401, "application/json")):
+            ok, detail = pawchive.validate_cookie_blocking()
+        self.assertFalse(ok)
+        self.assertIn("已失效", detail)
+        self.assertIn("401", detail)
+
+    def test_http_403_is_invalid(self):
+        with self._patch_probe(result=(403, "text/html")):
             ok, detail = pawchive.validate_cookie_blocking()
         self.assertFalse(ok)
         self.assertIn("已失效", detail)
 
     def test_login_wall_html_is_invalid(self):
-        """登录墙返回 HTML → json.loads 抛 JSONDecodeError（ValueError）。"""
-        def html_wall(url, **kw):
-            raise json.JSONDecodeError("Expecting value", "<html>", 0)
-        with self._patch_http(html_wall):
-            ok, detail = pawchive.validate_cookie_blocking()
-        self.assertFalse(ok)
-        self.assertIn("已失效", detail)
+        """登录墙：200/302 + HTML = 会话过期。"""
+        for code in (200, 302):
+            with self.subTest(code=code):
+                with self._patch_probe(result=(code, "text/html; charset=utf-8")):
+                    ok, detail = pawchive.validate_cookie_blocking()
+                self.assertFalse(ok)
+                self.assertIn("已失效", detail)
+                self.assertIn("登录页", detail)
 
-    def test_network_error_not_invalid(self):
-        """网络抖动 ≠ Cookie 失效：detail 必须落在「校验失败」口径。"""
-        def flaky(url, **kw):
-            raise RuntimeError("重试 2 次仍失败：url（TimeoutError）")
-        with self._patch_http(flaky):
+    def test_server_error_is_check_failure_not_invalid(self):
+        with self._patch_probe(result=(503, "text/html")):
             ok, detail = pawchive.validate_cookie_blocking()
         self.assertFalse(ok)
         self.assertIn("校验失败", detail)
+        self.assertIn("503", detail)
         self.assertNotIn("已失效", detail)
+
+    def test_network_error_not_invalid(self):
+        """网络抖动 ≠ Cookie 失效：detail 落在「校验失败」口径并点名原因。
+        这里喂的是旧格式的异常（没有 __cause__，原因在消息末尾括号里）。"""
+        err = RuntimeError("重试 2 次仍失败：url（TimeoutError）")
+        with self._patch_probe(raise_=err):
+            ok, detail = pawchive.validate_cookie_blocking()
+        self.assertFalse(ok)
+        self.assertIn("校验失败", detail)
+        self.assertIn("TimeoutError", detail)
+        self.assertNotIn("已失效", detail)
+
+
+class HttpProbeTest(_CookieBase):
+    """_http_probe：只看响应头的轻量探测。"""
+
+    class _Seq:
+        def __init__(self, items):
+            self.items = list(items)
+            self.calls = 0
+
+        def open(self, req, timeout=None):
+            self.calls += 1
+            it = self.items.pop(0)
+            if isinstance(it, BaseException):
+                raise it
+            return it
+
+    def test_returns_status_and_type_without_reading(self):
+        op = _FakeOpener(_FakeResp(200, "application/json; charset=utf-8"))
+        with mock.patch.object(pawchive, "_DIRECT_OPENER", op):
+            got = pawchive._http_probe("https://x/api", cookie="a=b", timeout=7)
+        self.assertEqual(got, (200, "application/json; charset=utf-8"))
+        self.assertEqual(op.calls, [("https://x/api", 7, "a=b")])
+
+    def test_http_error_status_is_the_answer(self):
+        op = _FakeOpener(_http_error(401))
+        with mock.patch.object(pawchive, "_DIRECT_OPENER", op):
+            got = pawchive._http_probe("https://x/api")
+        self.assertEqual(got, (401, "application/json"))
+        self.assertEqual(len(op.calls), 1, "401 是结论，不重试")
+
+    def test_retries_transient_server_errors(self):
+        seq = self._Seq([_http_error(503), _FakeResp(200, "application/json")])
+        with mock.patch.object(pawchive, "_DIRECT_OPENER", seq), \
+                mock.patch.object(pawchive.time, "sleep", lambda s: None):
+            got = pawchive._http_probe("https://x/api", retries=2)
+        self.assertEqual(got, (200, "application/json"))
+        self.assertEqual(seq.calls, 2)
+
+    def test_exhausted_retries_chain_the_cause(self):
+        err = TimeoutError("The read operation timed out")
+        op = _FakeOpener(err)
+        with mock.patch.object(pawchive, "_DIRECT_OPENER", op), \
+                mock.patch.object(pawchive.time, "sleep", lambda s: None):
+            with self.assertRaises(RuntimeError) as cm:
+                pawchive._http_probe("https://x/api", retries=2)
+        self.assertIs(cm.exception.__cause__, err)
+        self.assertEqual(len(op.calls), 2)
+        msg = str(cm.exception)
+        self.assertLess(msg.index("timed out"), msg.index("https://x/api"),
+                        "原因在前、URL 在后")
 
 
 class CookieCacheTest(_CookieBase):

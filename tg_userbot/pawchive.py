@@ -96,6 +96,45 @@ def _http_get_json(url, cookie=None, timeout=30, retries=4, deadline=None):
     raise RuntimeError(f"重试 {retries} 次仍失败：{url}（{last}）")
 
 
+def _http_probe(url, cookie=None, timeout=20, retries=2):
+    """只看响应头的轻量探测 → (HTTP 状态码, Content-Type)。**不读 body**。
+
+    鉴权类结论在响应头里就全了：会话有效 200 + JSON，失效 401，登录墙
+    HTML。收藏接口的 body 是整份收藏列表（几 MB、~60 KB/s 慢滴、中途
+    停顿 ≥20s）——2026-12-20 实测读到 2.88MB/45s 仍未完，读完必超时，所以
+    探到响应头立刻关连接。4xx（401 等）是结论、不重试；429/5xx 与网络
+    抖动按 _http_get_json 同款退避重试，耗尽抛 RuntimeError（**原因在前、
+    URL 在后**，并 from 最后一次异常——原因放在末尾会被调用方的截断丢掉）。"""
+    last = None
+    for attempt in range(retries):
+        req = urllib.request.Request(url)
+        req.add_header("User-Agent", _UA)
+        if cookie:
+            req.add_header("Cookie", cookie)
+        try:
+            with _DIRECT_OPENER.open(req, timeout=timeout) as r:
+                return (int(r.status),
+                        str(r.headers.get("Content-Type") or "").lower())
+        except urllib.error.HTTPError as e:
+            try:
+                ctype = str(e.headers.get("Content-Type") or "").lower()
+            finally:
+                e.close()
+            if e.code in (429, 500, 502, 503, 504) and attempt < retries - 1:
+                last = e
+                time.sleep(2 * (attempt + 1))
+                continue
+            return int(e.code), ctype
+        except (urllib.error.URLError, TimeoutError, ConnectionError,
+                OSError) as e:
+            last = e
+            if attempt < retries - 1:
+                time.sleep(2 * (attempt + 1))
+    raise RuntimeError(
+        f"重试 {retries} 次仍失败：{type(last).__name__}: {last}"
+        f"（{url}）") from last
+
+
 # ============================================================
 # 创作者：全量缓存 + 本地过滤（站点 q 参数无效）
 # ============================================================
@@ -2064,34 +2103,44 @@ def fetch_favorited_ids(cookie):
     return {str(f["id"]) for f in favs}
 
 
+def _cause_text(e):
+    """RuntimeError → 给人看的原因。优先 __cause__（_http_probe 链了最后一次
+    异常）；旧格式消息（原因在末尾的括号里）退而取括号内容。"""
+    cause = e.__cause__
+    if cause is not None:
+        return f"{type(cause).__name__}: {cause}"[:120]
+    m = re.search(r"（(.+)）\s*$", str(e))
+    return (m.group(1) if m else str(e))[:120]
+
+
 def validate_cookie_blocking(cookie=None, timeout=20, retries=2):
     """校验 Pawchive Cookie 会话是否仍有效（阻塞 HTTP，调用方放线程跑）。
 
-    打同一个 favorites 接口：返回 JSON（哪怕空收藏）= 会话有效；HTTP
-    401/403 = 明确失效；登录墙返回 HTML（JSON 解码炸）也按失效。网络抖动
-    **不算**失效——detail 里区分「已失效」与「校验失败（网络）」，调用方
-    只对前者提醒用户换 Cookie。返回 (ok, detail)。
-    """
+    探 favorites 接口但**只看响应头**（2026-12-20，见 _http_probe）：200 +
+    JSON = 会话有效；401/403 = 明确失效；2xx/3xx + HTML = 登录墙，按失效。
+    网络抖动 / 5xx **不算**失效——detail 落「校验失败」口径并点名真实原因
+    （此前取异常消息前 60 字符，长 URL 把末尾的原因挤掉了，状态里只剩
+    「校验失败（重试 2 次仍失败：https://…」），调用方只对「已失效」提醒
+    用户换 Cookie。此前把整份收藏列表读完才下结论——Cookie 明明有效，慢滴
+    的 body 却让校验必然超时，状态里常挂 ⚠️。返回 (ok, detail)。"""
     cookie = config.PAWCHIVE_COOKIE if cookie is None else cookie
     if not (cookie or "").strip():
         return False, "未配置"
     url = f"{config.PAWCHIVE_API_BASE}/api/v1/account/favorites?type=post"
     try:
-        favs = _http_get_json(url, cookie=cookie, timeout=timeout,
-                              retries=retries)
+        code, ctype = _http_probe(url, cookie=cookie, timeout=timeout,
+                                  retries=retries)
     except RuntimeError as e:
-        msg = str(e)
-        if "HTTP 401" in msg or "HTTP 403" in msg:
-            return False, f"已失效（{msg.split(':', 1)[0]}）"
-        return False, f"校验失败（{msg[:60]}）"
-    except ValueError:
-        # json.JSONDecodeError：接口吐登录页 HTML 而不是 JSON = 会话过期
-        return False, "已失效（站点返回登录页）"
+        return False, f"校验失败（{_cause_text(e)}）"
     except Exception as e:
         return False, f"校验失败（{type(e).__name__}）"
-    if isinstance(favs, list):
-        return True, f"有效（收藏 {len(favs)} 条）"
-    return True, "有效"
+    if code in (401, 403):
+        return False, f"已失效（HTTP {code}）"
+    if code == 200 and "json" in ctype:
+        return True, "有效"
+    if 200 <= code < 400 and "html" in ctype:
+        return False, "已失效（站点返回登录页）"
+    return False, f"校验失败（HTTP {code}）"
 
 
 # 校验结果缓存：🧪 按钮连点 / 面板刷新共用，TTL 内不重复打站点
