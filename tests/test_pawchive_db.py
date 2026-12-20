@@ -723,3 +723,110 @@ class AttCommandTest(_PawDbTestCase):
         text = pawchive.att_text("55")
         self.assertIn("无附件", text)
         self.assertIn("mega.nz/folder/z#K", text)
+
+
+class ListFailedClassifiedTest(_PawDbTestCase):
+    """FAILED 帖按「还有没有可恢复文件」分类——面板失败卡片的挑帖依据
+    （2026-12-20）。
+
+    此前面板取最老 5 条 FAILED：生产库里那全是死链帖，retry 按钮是空操作
+    （/paw retry 对纯死链帖直接跳过）。判定必须与 archive_pawchive_failed /
+    retry_pawchive_posts 同源：帖内有 PENDING 或 FAILED 非死链文件 = 可重投；
+    一个都没有（含无文件帖）= 纯死链。
+    """
+
+    DEAD = runtime_db.PAW_DEAD_LINK_MARK + " HTTP 404"
+
+    def _failed(self, post_id, file_errors, title=None):
+        """造一条 FAILED 帖；file_errors 每项是一个文件的失败原因，
+        None = 该文件留在 PENDING（崩溃态）。返回帖子行 id。"""
+        files = [{"url": f"https://x/{post_id}/{i}", "filename": f"{i}.bin"}
+                 for i in range(len(file_errors))]
+        runtime_db.enqueue_pawchive_posts("patreon", "42", "作者A", [
+            _post(post_id, files=files, title=title or f"帖 {post_id}")])
+        row = runtime_db.find_pawchive_posts_by_post_id(post_id)[0]
+        claimed = runtime_db.claim_next_pawchive_post(now=1000)
+        self.assertEqual(claimed["id"], row["id"], "夹具应领到刚入库的帖子")
+        for f, err in zip(runtime_db.list_pawchive_files(row["id"]),
+                          file_errors):
+            if err is not None:
+                runtime_db.mark_pawchive_file_failed(f["id"], error=err)
+        runtime_db.finalize_pawchive_post(
+            row["id"], runtime_db.PAW_POST_FAILED, error="下载失败")
+        return row["id"]
+
+    def test_dead_only_posts_are_counted_not_listed(self):
+        for i in range(3):
+            self._failed(f"d{i}", [self.DEAD, self.DEAD])
+        retryable, dead = runtime_db.list_failed_pawchive_posts_classified()
+        self.assertEqual((retryable, dead), ([], 3))
+
+    def test_recoverable_posts_newest_first_with_limit(self):
+        ids = [self._failed(f"r{i}", ["网络超时"]) for i in range(7)]
+        retryable, dead = runtime_db.list_failed_pawchive_posts_classified(
+            limit=5)
+        self.assertEqual([r["id"] for r in retryable], ids[::-1][:5],
+                         "最新的排前面（最老 5 条会被死链帖长期占满）")
+        self.assertEqual(dead, 0)
+        top = retryable[0]
+        self.assertEqual((top["title"], top["last_error"], top["attempts"]),
+                         ("帖 r6", "下载失败", 1))
+        self.assertIn("r6", top["post_url"])
+
+    def test_limit_does_not_hide_dead_count(self):
+        self._failed("r0", ["网络超时"])
+        self._failed("d0", [self.DEAD])
+        retryable, dead = runtime_db.list_failed_pawchive_posts_classified(
+            limit=1)
+        self.assertEqual(len(retryable), 1)
+        self.assertEqual(dead, 1)
+
+    def test_mixed_post_is_recoverable(self):
+        """帖里一个死链 + 一个活文件：可重投（活文件还能下），不算死链帖。"""
+        self._failed("m0", [self.DEAD, "HTTP 500"])
+        retryable, dead = runtime_db.list_failed_pawchive_posts_classified()
+        self.assertEqual((len(retryable), dead), (1, 0))
+
+    def test_pending_file_left_behind_is_recoverable(self):
+        """崩溃态：帖子 FAILED 但有文件还停在 PENDING——可重投。"""
+        self._failed("p0", [self.DEAD, None])
+        retryable, dead = runtime_db.list_failed_pawchive_posts_classified()
+        self.assertEqual((len(retryable), dead), (1, 0))
+
+    def test_no_file_post_is_dead(self):
+        """无文件帖：没有可恢复数据，与 retry/archive 的口径一致算纯死链。"""
+        self._failed("n0", [])
+        retryable, dead = runtime_db.list_failed_pawchive_posts_classified()
+        self.assertEqual((retryable, dead), ([], 1))
+
+    def test_empty_when_nothing_failed(self):
+        self.assertEqual(
+            runtime_db.list_failed_pawchive_posts_classified(), ([], 0))
+
+    def test_same_verdict_as_archive(self):
+        """分类结论 = 归档的实际处置：纯死链数 = 归档数，可重投帖原样留在
+        FAILED（2026-09-17：归档不得埋掉可恢复数据）。"""
+        for i in range(3):
+            self._failed(f"d{i}", [self.DEAD])
+            self._failed(f"r{i}", [self.DEAD, "HTTP 500"])
+        self._failed("n0", [])
+        self._failed("p0", [self.DEAD, None])
+        retryable, dead = runtime_db.list_failed_pawchive_posts_classified(
+            limit=100)
+        listed = {r["id"] for r in retryable}
+        self.assertEqual(len(listed), 4)
+        archived, kept = runtime_db.archive_pawchive_failed()
+        self.assertEqual((archived, kept), (dead, len(listed)))
+        left = runtime_db.list_pawchive_posts(
+            status=runtime_db.PAW_POST_FAILED, limit=100)
+        self.assertEqual({r["id"] for r in left}, listed)
+
+    def test_after_retry_only_dead_remain_failed(self):
+        """分类结论 = 重试的实际处置：可重投数 = 重投数，纯死链数 = 跳过数。"""
+        for i in range(2):
+            self._failed(f"d{i}", [self.DEAD])
+            self._failed(f"r{i}", [self.DEAD, "HTTP 500"])
+        requeued, skipped = runtime_db.retry_pawchive_posts()
+        self.assertEqual((requeued, skipped), (2, 2))
+        self.assertEqual(
+            runtime_db.list_failed_pawchive_posts_classified(), ([], 2))

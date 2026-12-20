@@ -1340,6 +1340,37 @@ def list_pawchive_posts(status=None, limit=100, desc=False):
     return [_row_to_pawchive_post(r) for r in rows]
 
 
+def list_failed_pawchive_posts_classified(limit=5):
+    """FAILED 帖按「还有没有可恢复文件」二分——看板失败卡片的挑帖依据
+    （2026-12-20）。
+
+    可恢复判定与 archive_pawchive_failed / retry_pawchive_posts 是同一条：
+    帖内有 PENDING、或 FAILED 且非死链的文件 = 可重投帖；一个都没有（含
+    无文件帖）= 纯死链帖——重试也是 404，/paw retry 对它们直接跳过，给
+    retry 按钮是空操作。返回 (可重投帖, 纯死链帖数)：可重投帖按 id 降序
+    （最新在前）取 limit 条；纯死链帖不逐条返回，只给计数（面板合并成
+    一张汇总卡）。此前看板取最老 5 条 FAILED，被死链帖长期占满。"""
+    def do(conn):
+        return _execute(
+            conn,
+            "SELECT p.*, SUM(CASE WHEN f.status=? OR (f.status=? AND "
+            "(f.error IS NULL OR f.error NOT LIKE ?)) THEN 1 ELSE 0 END) "
+            "AS recoverable FROM pawchive_posts p LEFT JOIN pawchive_files f "
+            "ON f.post_row=p.id WHERE p.status=? GROUP BY p.id "
+            "ORDER BY p.id DESC",
+            (PAW_FILE_PENDING, PAW_FILE_FAILED, PAW_DEAD_LINK_MARK + "%",
+             PAW_POST_FAILED)).fetchall()
+    rows = _read(do, "分类 Pawchive FAILED 帖")
+    retryable, dead = [], 0
+    for r in rows:
+        if int(r["recoverable"]) > 0:
+            if len(retryable) < int(limit):
+                retryable.append(_row_to_pawchive_post(r))
+        else:
+            dead += 1
+    return retryable, dead
+
+
 def find_pawchive_posts_by_post_id(post_id):
     """按站点帖子 ID 找已入库的帖子行（可能跨创作者多条，通常 0/1 条）。"""
     rows = _read(lambda c: _execute(

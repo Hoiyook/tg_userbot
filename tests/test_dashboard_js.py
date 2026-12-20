@@ -197,5 +197,48 @@ class DashboardActionWhitelistGuardTest(unittest.TestCase):
                           "（双入口漂移：面板指向了不存在的命令）")
 
 
+class ProblemChipConfirmGuardTest(unittest.TestCase):
+    """P2 控制（2026-12-20）：失败卡片上不可逆的处置按钮必须过确认。
+
+    renderProblems 按 hint 拆 chip，confirm 规则原为 /cancel|del/i。
+    pawchive 的 /paw_done（人工关账：FAILED → COMPLETED，没有撤销命令）
+    紧挨着 /paw_retry，误触一下帖子就不再重试——必须与 del 同等待遇；
+    /paw_retry、/paw_archive failed 可重做/记录保留，不得被误伤成每次弹窗。
+    """
+
+    @staticmethod
+    def _need_confirm_line():
+        html = open(_HTML, encoding="utf-8").read()
+        m = re.search(r"function renderProblems\(problems\) \{(.*?)\n\}\n",
+                      html, re.S)
+        assert m, "未找到 renderProblems（结构变动？）"
+        line = next((l.strip() for l in m.group(1).splitlines()
+                     if l.strip().startswith("const needConfirm =")), None)
+        assert line, "renderProblems 未找到 needConfirm 判定"
+        return line
+
+    def test_paw_done_rule_present_without_node(self):
+        self.assertRegex(self._need_confirm_line(), r"paw_done",
+                         "/paw_done 未列入确认规则")
+
+    @unittest.skipUnless(_HAS_NODE, "node 不存在（跳过规则求值）")
+    def test_only_irreversible_chips_need_confirm(self):
+        # 规则那行原样交给 node 求值（不重写规则，避免测试与实现各说各话）
+        script = ("const cmd = process.argv[1];\n"
+                  + self._need_confirm_line() + "\nconsole.log(needConfirm);\n")
+
+        def needs(cmd):
+            out = subprocess.run(["node", "-e", script, cmd],
+                                 capture_output=True, text=True,
+                                 timeout=20).stdout.strip()
+            return out == "true"
+
+        self.assertTrue(needs("/paw_done 163"), "/paw_done 关账不可逆，必须确认")
+        for cmd in ("/x del 5", "/retry_del 2"):
+            self.assertTrue(needs(cmd), f"{cmd} 既有确认不得回退")
+        for cmd in ("/paw_retry 163", "/paw_archive failed", "/115x retry 7"):
+            self.assertFalse(needs(cmd), f"{cmd} 不该弹确认")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -2292,9 +2292,10 @@ class QueuesProblemsTest(unittest.IsolatedAsyncioTestCase):
 
         逐渠道对照 bot 子命令（寻址键各渠道不同，绝不发明新命令）：
         bili/x/pixiv → /xx retry|del <id>；wnacg → <aid>；asmr → <RJ号>；
-        115x → <id>；pawchive → /paw_retry <行id>（bot 无单帖取消命令，
-        不给取消按钮——语义对齐而非硬加）。hint 命令必须在注册表里
-        （/api/cmd 白名单可执行）。"""
+        115x → <id>；pawchive → 可重投帖 /paw_retry <行id>｜/paw_done <行id>
+        （/paw_done = 人工关账，bot 既有命令；bot 无单帖删除命令，不给
+        del——语义对齐而非硬加）；纯死链帖合并一张卡 /paw_archive failed
+        （2026-12-20）。hint 命令必须在注册表里（/api/cmd 白名单可执行）。"""
         from tg_userbot import runtime_db, command_registry
         reg = {c.name for c in command_registry.ALL}
         # 各渠道造一条 FAILED（pawchive/extract 按无专用函数的实况直写 SQL，
@@ -2313,15 +2314,7 @@ class QueuesProblemsTest(unittest.IsolatedAsyncioTestCase):
         runtime_db._write(lambda c: runtime_db._execute(
             c, "UPDATE extract_tasks SET status='TERMINAL', error='需密码' "
                "WHERE archive_name='a.zip'"), "造解压终态")
-        created, _skipped = runtime_db.enqueue_pawchive_posts(
-            "pawchive", "c1", "作者甲",
-            [{"post_id": "pp1", "title": "paw 失败帖",
-              "published": "2026-10-01",
-              "post_url": "https://pawchive.pw/pp1", "subdir": "作者甲",
-              "files": [], "ext_links": []}])
-        runtime_db._write(lambda c: runtime_db._execute(
-            c, "UPDATE pawchive_posts SET status='FAILED', "
-               "last_error='站点死链' WHERE post_id='pp1'"), "造 paw 失败")
+        self._failed_post(runtime_db, "pp1", ["HTTP 500"], title="paw 失败帖")
         client = make_client()
         await client.start_server()
         try:
@@ -2396,6 +2389,82 @@ class QueuesProblemsTest(unittest.IsolatedAsyncioTestCase):
                              "label 不得是 task_id（截图事故）")
         finally:
             _state.QUEUE["retry"] = []
+
+    def _failed_post(self, runtime_db, post_id, file_errors, title=None):
+        """造一条 FAILED 的 pawchive 帖（入库 → 领取 → 文件逐个标失败 →
+        收尾 FAILED）；file_errors 每项是一个文件的失败原因。返回帖子行 id。"""
+        files = [{"url": f"https://x/{post_id}/{i}", "filename": f"{i}.bin"}
+                 for i in range(len(file_errors))]
+        runtime_db.enqueue_pawchive_posts(
+            "pawchive", "c1", "作者甲",
+            [{"post_id": post_id, "title": title or f"帖 {post_id}",
+              "published": "2026-10-01",
+              "post_url": f"https://pawchive.pw/{post_id}", "subdir": "作者甲",
+              "files": files, "ext_links": []}])
+        row = runtime_db.find_pawchive_posts_by_post_id(post_id)[0]
+        claimed = runtime_db.claim_next_pawchive_post(now=1000)
+        self.assertEqual(claimed["id"], row["id"], "夹具应领到刚入库的帖子")
+        for f, err in zip(runtime_db.list_pawchive_files(row["id"]),
+                          file_errors):
+            runtime_db.mark_pawchive_file_failed(f["id"], error=err)
+        runtime_db.finalize_pawchive_post(
+            row["id"], runtime_db.PAW_POST_FAILED, error="下载失败")
+        return row["id"]
+
+    async def test_problems_pawchive_retryable_posts_get_retry_and_done(self):
+        """pawchive 失败卡片（2026-12-20 修：只有 retry，且 5 张全是死链帖——
+        /paw retry 对纯死链帖直接跳过，按钮是空操作）。
+
+        可重投帖排最前、最新的在前；按钮 /paw_retry <行id>｜/paw_done <行id>
+        （/paw_done = 人工关账，bot 既有命令）；纯死链帖不逐张占位，合并成
+        一张卡给 /paw_archive failed（批量归档）。"""
+        from tg_userbot import api_server, runtime_db
+        safe = api_server._safe_command_names()
+        ids = {i: self._failed_post(runtime_db, f"p{i}", ["HTTP 500"],
+                                    title=f"可重投帖 p{i}") for i in range(7)}
+        self._failed_post(
+            runtime_db, "d0", [runtime_db.PAW_DEAD_LINK_MARK + "：404"],
+            title="死链帖 d0")
+        data = await self._get_queues()
+        rows = [p for p in data["problems"] if p["where"] == "pawchive"]
+        retry = [p for p in rows
+                 if (p.get("hint") or "").startswith("/paw_retry ")]
+        self.assertEqual([p["label"] for p in retry],
+                         [f"可重投帖 p{i}" for i in (6, 5, 4, 3, 2)])
+        for p in retry:
+            i = int(p["label"].rsplit("p", 1)[1])
+            self.assertEqual(p["hint"],
+                             f"/paw_retry {ids[i]}｜/paw_done {ids[i]}")
+            self.assertEqual(p["status"], "FAILED")
+            self.assertEqual(p["url"], f"https://pawchive.pw/p{i}")
+            for cmd in p["hint"].split("｜"):
+                self.assertIn(cmd.split()[0].lstrip("/"), safe,
+                              "面板按钮经 /api/cmd 白名单执行，必须可点")
+        archive = [p for p in rows if p.get("hint") == "/paw_archive failed"]
+        self.assertEqual(len(archive), 1)
+        self.assertIn("1 个纯死链帖", archive[0]["label"])
+        self.assertNotIn("死链帖 d0", [p["label"] for p in rows])
+
+    async def test_problems_pawchive_dead_links_collapse_into_one_card(self):
+        """全是死链帖时只出一张汇总卡 + /paw_archive failed（既是 bot 既有
+        命令，又必须过 /api/cmd 白名单）；不给空操作的 retry 按钮。"""
+        from tg_userbot import api_server, runtime_db
+        for i in range(7):
+            self._failed_post(
+                runtime_db, f"d{i}",
+                [runtime_db.PAW_DEAD_LINK_MARK + "：404"],
+                title=f"死链帖 d{i}")
+        data = await self._get_queues()
+        rows = [p for p in data["problems"] if p["where"] == "pawchive"]
+        self.assertEqual(len(rows), 1, "纯死链帖不逐张占位")
+        card = rows[0]
+        self.assertIn("7 个纯死链帖", card["label"])
+        self.assertEqual(card["hint"], "/paw_archive failed")
+        self.assertIn("paw_archive", api_server._safe_command_names())
+        self.assertEqual(card["status"], "FAILED")
+        self.assertIsNone(card["attempts"])
+        self.assertIsNone(card["url"])
+        self.assertNotIn("retry", card["hint"], "死链帖重试无意义")
 
     async def test_problems_listens_failed_with_hint(self):
         """两类失败给不同处置 hint：源已消失 → del（重试无用）；

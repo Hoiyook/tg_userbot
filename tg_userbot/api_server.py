@@ -2286,11 +2286,24 @@ async def _queue_problems():
             pass
     try:
         from . import runtime_db
-        for r in runtime_db.list_pawchive_posts(status="FAILED", limit=5):
+        # 2026-12-20 修：此前取最老 5 条 FAILED——生产库里那全是死链帖，
+        # /paw retry 对纯死链帖直接跳过，5 张卡的 retry 按钮都是空操作。
+        # 改为按「还有没有可恢复文件」二分：可重投帖最新 5 条在前，按钮
+        # /paw_retry（重投）｜/paw_done（人工关账＝不再重试的显式出口）；
+        # 纯死链帖不逐张占位，合并一张卡给 /paw_archive failed（批量归档）。
+        # 都是 bot 既有命令，不发明新命令（2026-11-17 owner 要求）。
+        retryable, dead = runtime_db.list_failed_pawchive_posts_classified(
+            limit=5)
+        for r in retryable:
             _add("pawchive", r.get("title") or r.get("post_id") or "?",
                  "FAILED", r.get("attempts"), None,
-                 f"/paw_retry {r.get('id')}", r.get("last_error"),
-                 url=r.get("post_url"))
+                 f"/paw_retry {r.get('id')}｜/paw_done {r.get('id')}",
+                 r.get("last_error"), url=r.get("post_url"))
+        if dead:
+            _add("pawchive",
+                 f"{dead} 个纯死链帖（站点缺文件 404，重试无意义）",
+                 "FAILED", None, None, "/paw_archive failed",
+                 "归档后移出失败列表，记录保留（/paw archive 可查）")
     except Exception:
         pass
     return problems

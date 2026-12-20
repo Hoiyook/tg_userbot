@@ -1802,15 +1802,19 @@ function renderProblems(problems) {
     // 各自执行各自确认），删除类单独 confirm；单命令（如 /paw_retry 163）
     // 照常一个按钮。2026-11-17：此前整串一个 chip——owner 分不清点下去
     // 到底是重试还是删除。
+    // 2026-12-20：pawchive 的 /paw_done（人工关账 FAILED → COMPLETED，没有
+    // 撤销命令）紧挨着 /paw_retry，误触一下帖子就不再重试——与 del 同等
+    // 待遇必须确认。
     const hint = p.hint
       ? '<div class="chips" style="margin-top:4px">' +
         p.hint.split("｜").map(c => {
           const cmd = c.trim();
-          const needConfirm = /cancel|del/i.test(cmd);
+          const needConfirm = /cancel|del|paw_done/i.test(cmd);
           const safe = esc(cmd).replace(/'/g, "\\'");
           const onclick = 'problemCmd(\'' + safe + '\',' +
             (needConfirm ? 'true' : 'false') + ')';
           const label = /retry/i.test(cmd) ? "🔁 " + cmd
+            : /paw_done/i.test(cmd) ? "✅ " + cmd
             : needConfirm ? "🗑 " + cmd
             : "⚡ " + cmd;
           return '<span class="chip mini" onclick="' + onclick +
