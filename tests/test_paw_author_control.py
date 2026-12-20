@@ -1,7 +1,9 @@
-"""作者级暂停 / 取消排队（2026-12-17）。
+"""作者级暂停 / 取消排队 / 移出扫描（2026-12-17、2026-12-20）。
 
 - 暂停作者：不再领取其 PENDING 帖、回填轮巡跳过；恢复后继续；
 - 取消排队：把某作者 PENDING 帖标 CANCELLED（误扫后清队列）；
+- 移出扫描：作者从扫描名单消失、轮巡跳过，帖子与排队下载不动；重新
+  扫描即加回；
 - worker 领取时把暂停集合传给 SQL 排除。
 """
 import os as _os, sys as _sys  # noqa: E402
@@ -23,6 +25,7 @@ from tg_userbot import config  # noqa: E402
 from tg_userbot import pawchive  # noqa: E402
 from tg_userbot import pawchive_worker  # noqa: E402
 from tg_userbot import runtime_db  # noqa: E402
+from tg_userbot import state  # noqa: E402
 
 
 def _post(post_id="1", source_id="x"):
@@ -187,6 +190,150 @@ class WorkerClaimExcludeTest(unittest.TestCase):
         self.assertEqual(got, fake_post)
         self.assertEqual(claim.call_args.kwargs.get("exclude_creator_ids"),
                          {"A"})
+
+
+class RemoveScannedAuthorTest(_DbCase):
+    """移出扫描（2026-12-20 owner：「删」= 以后不再扫描该作者，不删数据；
+    「增」= 扫描他，自动回到名单）。
+
+    真库 + 真名单文件（RUNTIME_DIR 已指到临时目录），不 mock 列表——
+    列表、轮巡、计划文本必须同时看不到被移出的作者。
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.enqueue("A", "Alpha", ["1", "2"])
+        self.enqueue("B", "Beta", ["3"])
+        self.enqueue("C", "Gamma", ["4"])
+        self._saved_running = state.PAW_SCAN_RUNNING
+        state.PAW_SCAN_RUNNING = None
+
+    def tearDown(self):
+        state.PAW_SCAN_RUNNING = self._saved_running
+        super().tearDown()
+
+    def _ids(self):
+        return [c["creator_id"] for c in pawchive.list_scanned_creators()]
+
+    def test_removed_author_leaves_list_and_stays_removed(self):
+        out = pawchive.remove_scanned_author_reply("Beta")
+        self.assertIn("已移出扫描", out)
+        self.assertIn("Beta", out)
+        self.assertEqual(self._ids(), ["A", "C"])
+        self.assertEqual(pawchive.removed_author_ids(), {"B"},
+                         "名单落盘：重启后仍然移出")
+        self.assertEqual(pawchive.removed_authors_view(),
+                         [{"id": "B", "name": "Beta"}])
+
+    def test_accepts_name_hash_id_and_pure_id(self):
+        # 站点创作者 id 是纯数字——「名字#id」语法只认数字 id
+        self.enqueue("1001", "Delta", ["5"])
+        self.enqueue("1002", "Epsilon", ["6"])
+        self.assertIn("已移出扫描",
+                      pawchive.remove_scanned_author_reply("Epsilon#1002"))
+        self.assertIn("已移出扫描",
+                      pawchive.remove_scanned_author_reply("1001"))
+        self.assertNotIn("1001", self._ids())
+        self.assertNotIn("1002", self._ids())
+        self.assertEqual(len(self._ids()), 3)
+
+    def test_unknown_author_and_empty_usage(self):
+        self.assertIn("❌", pawchive.remove_scanned_author_reply("不存在的人"))
+        self.assertIn("用法", pawchive.remove_scanned_author_reply(""))
+        self.assertEqual(len(self._ids()), 3)
+
+    def test_keeps_posts_and_queue_downloadable(self):
+        """移出只管扫描：帖子记录一条不动，排队帖照常被 worker 领取。"""
+        pawchive.remove_scanned_author_reply("Alpha")
+        self.assertNotIn("A", pawchive.paused_author_ids(),
+                         "移出 ≠ 暂停：不得拦住他排队帖的下载")
+        got = runtime_db.claim_next_pawchive_post(
+            now=1000, exclude_creator_ids=pawchive.paused_author_ids())
+        self.assertEqual(got["creator_id"], "A")
+        self.assertEqual(len(runtime_db.list_pawchive_posts(limit=100)), 4)
+
+    def test_removing_lifts_pause(self):
+        """移出时顺手解暂停——否则以后加回来会被一条看不见的暂停记录拦住。"""
+        pawchive.pause_author_reply("Alpha")
+        pawchive.remove_scanned_author_reply("Alpha")
+        self.assertNotIn("A", pawchive.paused_author_ids())
+
+    def test_overview_and_schedule_skip_removed_author(self):
+        pawchive.remove_scanned_author_reply("Beta")
+        hist = os.path.join(self.dir, "h.jsonl")      # 不存在 = 无历史
+        with mock.patch.object(pawchive, "PAWB_HISTORY_FILE", hist), \
+                mock.patch.object(pawchive, "_load_pawb_state",
+                                  return_value={"cursor": 0}), \
+                mock.patch.object(pawchive, "_load_author_last",
+                                  return_value={}):
+            ov = pawchive.backfill_status_overview()
+            text = pawchive.backfill_schedule_text()
+        self.assertEqual([a["id"] for a in ov["authors"]], ["A", "C"])
+        self.assertEqual(ov["current"]["total_creators"], 2)
+        self.assertEqual([n["name"] for n in ov["next_batch"]],
+                         ["Alpha", "Gamma"])
+        self.assertEqual(ov["removed"], [{"id": "B", "name": "Beta"}])
+        self.assertNotIn("Beta", text)
+
+    def test_backfill_round_never_visits_removed_author(self):
+        pawchive.remove_scanned_author_reply("Beta")
+        calls = []
+
+        async def fake_backfill(name, months=None):
+            calls.append(name)
+            return f"已回填 {name}"
+
+        async def no_sleep(_):
+            return None
+
+        with mock.patch.object(pawchive, "backfill_author",
+                               side_effect=fake_backfill), \
+                mock.patch.object(pawchive, "PAWB_MAX_AUTHORS_PER_ROUND", 3), \
+                mock.patch.object(pawchive.asyncio, "sleep", new=no_sleep):
+            asyncio.run(pawchive.backfill_round(0))
+        self.assertNotIn("Beta", calls)
+
+    def test_scan_start_brings_removed_author_back(self):
+        """重新扫描（/paw_plan，TG 里发也算）= 加回名单。"""
+        pawchive.remove_scanned_author_reply("Beta")
+        self.assertEqual(self._ids(), ["A", "C"])
+        seen = []
+
+        async def fake_scan(creator, scope, since):
+            seen.append(creator["id"])
+
+        async def go():
+            await pawchive.start_scan(
+                {"id": "B", "name": "Beta", "service": "patreon"})
+            await asyncio.sleep(0)
+
+        with mock.patch.object(pawchive, "_scan_and_notify", new=fake_scan):
+            asyncio.run(go())
+        self.assertEqual(seen, ["B"])
+        self.assertEqual(self._ids(), ["A", "B", "C"])
+        self.assertEqual(pawchive.removed_author_ids(), set())
+
+    def test_scan_of_other_author_keeps_removed_list(self):
+        pawchive.remove_scanned_author_reply("Beta")
+
+        async def fake_scan(creator, scope, since):
+            return None
+
+        async def go():
+            await pawchive.start_scan(
+                {"id": "Z", "name": "New", "service": "patreon"})
+            await asyncio.sleep(0)
+
+        with mock.patch.object(pawchive, "_scan_and_notify", new=fake_scan):
+            asyncio.run(go())
+        self.assertEqual(pawchive.removed_author_ids(), {"B"})
+
+    def test_parse_remove_author_subcommand(self):
+        self.assertEqual(
+            pawchive.parse_paw_command("/paw remove_author Beta#B"),
+            ("remove_author", "Beta#B"))
+        self.assertEqual(pawchive.parse_paw_command("/paw_remove_author B"),
+                         ("remove_author", "B"))
 
 
 if __name__ == "__main__":

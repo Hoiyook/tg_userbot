@@ -1347,34 +1347,46 @@ def promote_to_front(ref):
 
 
 def list_scanned_creators():
-    """已扫过的作者（按首帖时间升序稳定排序，含每作者帖数）。"""
+    """已扫过的作者（按首帖时间升序稳定排序，含每作者帖数）。
+
+    已移出扫描的作者不在其中（2026-12-20）：轮巡、面板列表、/paw schedule
+    共用这一份，移出即处处看不到；重新扫描（start_scan）自动加回。"""
     try:
-        return runtime_db.list_backfill_creators()
+        rows = runtime_db.list_backfill_creators()
     except runtime_db.DbUnavailable:
         return []
+    removed = removed_author_ids()
+    if not removed:
+        return rows
+    return [c for c in rows if str(c.get("creator_id")) not in removed]
 
 
 # ============================================================
-# 作者级暂停 / 取消排队（2026-12-17 owner）
+# 作者级暂停 / 取消排队 / 移出扫描（2026-12-17、2026-12-20 owner）
 # ============================================================
 # 暂停：该作者的 PENDING 帖不再被 worker 领取（SQL 排除）、回填轮巡跳过；
 # 恢复后自动继续。取消排队：把某作者 PENDING 帖标 CANCELLED（误扫清理）。
+# 移出扫描：作者从扫描名单消失、轮巡跳过，帖子记录与排队下载都不动；
+# 重新扫描（/paw_plan）即加回。
 def _paused_authors_path():
     return os.path.join(config.RUNTIME_DIR, "paw_paused_authors.json")
 
 
-def load_paused_authors():
+def _removed_authors_path():
+    return os.path.join(config.RUNTIME_DIR, "paw_removed_authors.json")
+
+
+def _load_author_file(path):
     """{creator_id: {"name": str, "at": float}}；坏文件按空处理。"""
     try:
-        with open(_paused_authors_path(), encoding="utf-8") as f:
+        with open(path, encoding="utf-8") as f:
             d = json.load(f)
         return d if isinstance(d, dict) else {}
     except Exception:
         return {}
 
 
-def save_paused_authors(data):
-    path = _paused_authors_path()
+def _save_author_file(path, data):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
@@ -1382,9 +1394,56 @@ def save_paused_authors(data):
     os.replace(tmp, path)
 
 
+def load_paused_authors():
+    return _load_author_file(_paused_authors_path())
+
+
+def save_paused_authors(data):
+    _save_author_file(_paused_authors_path(), data)
+
+
 def paused_author_ids():
     """已暂停的 creator_id 集合（worker 领取 / 回填过滤共用）。"""
     return set(load_paused_authors().keys())
+
+
+def load_removed_authors():
+    return _load_author_file(_removed_authors_path())
+
+
+def save_removed_authors(data):
+    _save_author_file(_removed_authors_path(), data)
+
+
+def removed_author_ids():
+    """已移出扫描的 creator_id 集合（扫描作者列表的过滤源）。"""
+    return set(load_removed_authors().keys())
+
+
+def removed_authors_view():
+    """已移出扫描的作者（面板展示用）：[{id, name}]，按移出时间升序。"""
+    data = load_removed_authors()
+    items = [{"id": str(cid),
+              "name": str((rec or {}).get("name") or cid)}
+             for cid, rec in data.items()]
+    items.sort(key=lambda x: float((data[x["id"]] or {}).get("at") or 0))
+    return items
+
+
+def _restore_removed_author(creator):
+    """扫描开跑 = 加入扫描名单：被移出过的作者在这里加回。
+
+    /paw_plan、待办队列接力、创作者页链接直投都经 start_scan——TG 里发
+    命令加回与面板「扫描并添加」同一条路。返回是否真的加回了谁。"""
+    cid = str((creator or {}).get("id") or "").strip()
+    if not cid:
+        return False
+    data = load_removed_authors()
+    if cid not in data:
+        return False
+    data.pop(cid, None)
+    save_removed_authors(data)
+    return True
 
 
 def _find_scanned_author(ref):
@@ -1508,6 +1567,34 @@ def cancel_queue_reply(ref):
     tail = "" if n else "\n（该作者当前没有排队中的帖）"
     return (f"{TEXT_PREFIX} 🗑 已取消「{name}」#{cid} 的 {n} 条排队帖"
             f"（标记 CANCELLED，不再下载；在途的不受影响）{tail}")
+
+
+def remove_scanned_author_reply(ref):
+    """/paw remove_author <作者>：移出扫描名单——以后不再扫描他，不删数据。
+
+    帖子记录、已下载文件、排队中的帖都不动（排队帖照常下载）；作者从
+    扫描作者列表与轮巡里消失。加回 = 重新 /paw_plan 他（start_scan 挂钩）。"""
+    if not str(ref or "").strip():
+        return (f"{TEXT_PREFIX} 用法："
+                "/paw remove_author <作者名|名字#id|数字id>")
+    hit, err = _find_scanned_author(ref)
+    if not hit:
+        return f"{TEXT_PREFIX} ❌ {err}"
+    cid = str(hit["creator_id"])
+    data = load_removed_authors()
+    data[cid] = {"name": hit.get("creator_name") or "", "at": time.time()}
+    save_removed_authors(data)
+    # 看不见的暂停记录会拦住他加回后的排队帖——顺手清掉
+    paused = load_paused_authors()
+    if cid in paused:
+        paused.pop(cid, None)
+        save_paused_authors(paused)
+    name = hit.get("creator_name") or cid
+    return (f"{TEXT_PREFIX} 🚫 已移出扫描「{name}」#{cid}\n"
+            "· 回填轮巡、扫描作者列表里都不再有他\n"
+            "· 帖子记录和已下载文件不动；已排队的帖照常下载"
+            "（要停用 /paw cancel_queue）\n"
+            f"· 加回：/paw_plan {name}#{cid}（扫描即回到名单）")
 
 
 # 回填执行历史（2026-11-02）：每轮结束追加一条 JSONL（单行 append 纪律，
@@ -1640,6 +1727,7 @@ def backfill_status_overview() -> dict:
         },
         "next_batch": next_batch,
         "authors": authors,
+        "removed": removed_authors_view(),
         "running": running,
         "plan_queue": plan_queue_view(),
         "history": hist,
@@ -2471,6 +2559,7 @@ async def start_scan(creator, scope="notfaved", since=None):
     state.PAW_SCAN_RUNNING = _creator_label(creator)
     state.PAW_SCAN_PROGRESS = {
         "started": time.monotonic(), "stage": "准备中", "detail": ""}
+    _restore_removed_author(creator)   # 扫描 = 加入扫描名单（移出过的加回）
     _mark_active_scan(creator, scope, since)
     task = asyncio.create_task(_scan_and_notify(creator, scope, since))
     _SPAWNED_SCANS.add(task)
@@ -3696,7 +3785,7 @@ def parse_paw_command(text):
     head_l = head.lstrip("_").lower()
     if head_l in ("help", "status", "plan", "search", "retry", "pause",
                   "resume", "pause_author", "resume_author", "paused",
-                  "cancel_queue",
+                  "cancel_queue", "remove_author",
                   "manual", "done", "archive", "att", "post",
                  "schedule",
                   "cookie", "csv", "find", "pr", "since", "fail",
@@ -3732,6 +3821,9 @@ async def command_reply(event, cmd_text):
         return
     if action == "cancel_queue":
         await event.reply(cancel_queue_reply(arg), link_preview=False)
+        return
+    if action == "remove_author":
+        await event.reply(remove_scanned_author_reply(arg), link_preview=False)
         return
     if action == "manual":
         if (arg or "").strip().lower() == "export":
@@ -3850,6 +3942,11 @@ def _help_text():
         "  /paw retry <行ID|all> —— 失败帖子重投\n"
         "  /paw fail —— 非死链失败明细（404 死链不占版面）\n"
         "  /paw pause / resume —— 暂停/恢复下载 worker\n"
+        "  /paw pause_author / resume_author <作者> —— 暂停/恢复某作者"
+        "（暂停连排队帖一起拦）\n"
+        "  /paw remove_author <作者> —— 移出扫描名单：以后不再扫他，不删数据；"
+        "重新 /paw_plan 他即加回\n"
+        "  /paw cancel_queue <作者> —— 取消其排队帖；/paw paused —— 已暂停作者\n"
         "  /paw cookie <Cookie> —— 保存会话 Cookie（用于收藏对比）\n"
         "  /paw csv <作者名> —— 导出直链清单 CSV 发到收藏夹\n"
         "  /paw 或 /paw status —— 状态总览\n\n"

@@ -13,6 +13,7 @@
 
 node 不存在（CI/极简环境）时 skip——守卫只在有 node 的开发机上咬人。
 """
+import json
 import os
 import re
 import shutil
@@ -238,6 +239,175 @@ class ProblemChipConfirmGuardTest(unittest.TestCase):
             self.assertTrue(needs(cmd), f"{cmd} 既有确认不得回退")
         for cmd in ("/paw_retry 163", "/paw_archive failed", "/115x retry 7"):
             self.assertFalse(needs(cmd), f"{cmd} 不该弹确认")
+
+
+def _extract_function(html, name):
+    """从看板 HTML 里原样抠出一个顶层函数（到行首第一个 } 为止）。"""
+    m = re.search(r"function " + re.escape(name) + r"\([^)]*\) \{.*?\n\}\n",
+                  html, re.S)
+    assert m, f"未找到函数 {name}（结构变动？）"
+    return m.group(0)
+
+
+class PawAuthorToolsGuardTest(unittest.TestCase):
+    """扫描作者的增 / 删 / 模糊查（2026-12-20 owner）。
+
+    「增」必须走既有的 /paw_plan（不另造接口）；「模糊查」在本地筛、
+    不发请求（输入即筛）；作者行上的不可逆/半不可逆按钮必须用页内弹窗
+    fsModal——原生 confirm() 在 iOS PWA standalone 下被静默吞掉，按钮会
+    「点了没反应」（2026-11-08 实测，见文件管理器处注释；旧的「取消排队」
+    一直踩着这个坑）。
+    """
+
+    def _html(self):
+        return open(_HTML, encoding="utf-8").read()
+
+    def test_inputs_present(self):
+        # 对整份 HTML 断言一律用 in（assertIn 失败会把 100KB 页面全打出来）
+        html = self._html()
+        self.assertTrue('id="pawAuthorQ"' in html, "缺搜索框")
+        self.assertTrue('id="pawPlanIn"' in html, "缺「扫描并添加」输入框")
+        self.assertTrue("pawPlanAdd" in html)
+        self.assertTrue("pawAuthorRemove" in html)
+        self.assertTrue("pawPlanReadd" in html, "已移出名单要能一键加回")
+        self.assertTrue("paw_author_remove" in html)
+
+    def test_add_runs_existing_plan_command(self):
+        add = _extract_function(self._html(), "pawPlanAdd")
+        self.assertIn('"/paw_plan "', add, "「增」必须执行既有 bot 命令 /paw_plan")
+        self.assertNotIn("/api/action/", add, "不另造接口")
+        readd = _extract_function(self._html(), "pawPlanReadd")
+        self.assertIn('"/paw_plan "', readd)
+
+    def test_filter_is_local_no_request(self):
+        render = _extract_function(self._html(), "renderPawAuthors")
+        self.assertNotIn("api(", render, "模糊查必须本地筛，不发请求")
+        self.assertIn("pawAuthorQ", render)
+
+    def test_author_buttons_use_inpage_modal(self):
+        html = self._html()
+        for fn in ("pawAuthorOp", "pawAuthorRemove"):
+            # 只看代码：整行注释里提到「原生 confirm()」是说明，不算调用
+            src = "\n".join(
+                ln for ln in _extract_function(html, fn).splitlines()
+                if not ln.strip().startswith("//"))
+            self.assertNotRegex(src, r"(?<![\w.])confirm\(",
+                                f"{fn} 用了原生 confirm()——iOS PWA 下被吞掉")
+        self.assertIn("fsModal(", _extract_function(html, "pawAuthorRemove"))
+
+    @unittest.skipUnless(_HAS_NODE, "node 不存在（跳过渲染求值）")
+    def test_filter_and_removed_list_rendering(self):
+        # 渲染函数原样交给 node 跑（只垫 esc / document）：筛名字、筛 id、
+        # 不区分大小写、计数行、无匹配、已移出名单一键加回
+        fn = _extract_function(self._html(), "renderPawAuthors")
+        script = (
+            "const esc = s => String(s);\n"
+            "const _stubs = {};\n"
+            "const document = {getElementById: id => _stubs[id] || {value: ''}};\n"
+            "let _pawAuthors = []; let _pawRemoved = [];\n"
+            + fn +
+            "\nconst rows = [\n"
+            "  {id: '1', name: 'ABP_ART', last_run: '12-18 16:51',"
+            " latest_post: '2025-11-29', next: true},\n"
+            "  {id: '22', name: 'Zuki', last_run: '', latest_post: ''},\n"
+            "  {id: '90317094', name: 'Yukino AI\\u2764\\ufe0f', last_run: '',"
+            " latest_post: '', paused: true},\n"
+            "];\n"
+            "const removed = [{id: '7', name: '\\u5df2\\u79fb\\u51fa\\u7684\\u4f5c\\u8005'}];\n"
+            "const run = q => {_stubs.pawAuthorQ = {value: q};\n"
+            "  return renderPawAuthors(rows, removed);};\n"
+            "const names = h => [...h.matchAll(/class=\"nm wrap\">([^<]*)/g)]\n"
+            "  .map(m => m[1].trim());\n"
+            "const count = h => (h.match(/\\u5339\\u914d \\d+ \\/ \\u5171 \\d+/)"
+            " || [''])[0];\n"
+            "console.log(JSON.stringify({\n"
+            "  all: names(run('')), q1: names(run('zuk')), q2: names(run('yukino')),\n"
+            "  q3: names(run('9031')), q5: names(run('uki')), q4: names(run('zzz')),\n"
+            "  c1: count(run('uki')), c0: count(run('')),\n"
+            "  removed: run('').includes('\\u5df2\\u79fb\\u51fa\\u7684\\u4f5c\\u8005'),\n"
+            "  readd: run('').includes(\"pawPlanReadd('7')\"),\n"
+            "  removeBtn: run('').includes(\"pawAuthorRemove('1'\"),\n"
+            "}));\n"
+        )
+        out = subprocess.run(["node", "-e", script], capture_output=True,
+                             text=True, timeout=20)
+        self.assertEqual(out.returncode, 0, out.stderr[:400])
+        r = json.loads(out.stdout)
+        self.assertEqual(r["all"], ["ABP_ART", "Zuki", "Yukino AI❤️"])
+        self.assertEqual(r["q1"], ["Zuki"], "按名字包含匹配")
+        self.assertEqual(r["q2"], ["Yukino AI❤️"], "不区分大小写")
+        self.assertEqual(r["q3"], ["Yukino AI❤️"], "按 id（前缀）匹配")
+        self.assertEqual(r["q5"], ["Zuki", "Yukino AI❤️"], "多命中全列出，保持原顺序")
+        self.assertEqual(r["q4"], [], "无匹配时列表为空")
+        self.assertEqual(r["c1"], "匹配 2 / 共 3")
+        self.assertEqual(r["c0"], "", "无关键词时不显示计数行")
+        self.assertTrue(r["removed"], "已移出名单要显示")
+        self.assertTrue(r["readd"], "已移出名单点名字走 /paw_plan 加回")
+        self.assertTrue(r["removeBtn"], "作者行要有「移出扫描」按钮")
+
+    @unittest.skipUnless(_HAS_NODE, "node 不存在（跳过接线求值）")
+    def test_typing_in_search_box_updates_the_list_container(self):
+        """真实接线：搜索框 oninput 属性里的表达式执行后，列表容器的内容
+        必须跟着变。只测 renderPawAuthors 的返回值会漏掉「返回值被丢弃」
+        这种接线错误——2026-12-20 线上实测：打完字列表纹丝不动。"""
+        html = self._html()
+        m = re.search(r'id="pawAuthorQ"[^>]*?oninput="([^"]+)"', html, re.S)
+        self.assertTrue(m, "搜索框没有 oninput")
+        handler = json.dumps(m.group(1))
+        fns = [f for f in ("renderPawAuthors", "pawAuthorRerender")
+               if re.search(r"function " + f + r"\(", html)]
+        script = (
+            "const esc = s => String(s);\n"
+            "const els = {};\n"
+            "const document = {getElementById: id => els[id] ||"
+            " (els[id] = {value: '', innerHTML: ''})};\n"
+            "let _pawAuthors = []; let _pawRemoved = [];\n"
+            + "\n".join(_extract_function(html, f) for f in fns) +
+            "\nconst rows = [{id: '1', name: 'ABP_ART'},"
+            " {id: '2', name: 'Falling Sakee'}];\n"
+            "const box = document.getElementById('pawAuthors');\n"
+            "box.innerHTML = renderPawAuthors(rows, []);   // 首次加载\n"
+            "const q = document.getElementById('pawAuthorQ');\n"
+            "const n = () => (box.innerHTML.match(/class=\"ptab\"/g) || []).length;\n"
+            "const out = {loaded: n()};\n"
+            "q.value = 'sakee'; eval(" + handler + "); out.typed = n();\n"
+            "out.count = (box.innerHTML.match(/匹配 \\d+ \\/ 共 \\d+/) || [''])[0];\n"
+            "out.sakeeOnly = box.innerHTML.includes('Falling Sakee') &&"
+            " !box.innerHTML.includes('ABP_ART');\n"
+            "q.value = ''; eval(" + handler + "); out.cleared = n();\n"
+            "console.log(JSON.stringify(out));\n"
+        )
+        res = subprocess.run(["node", "-e", script], capture_output=True,
+                             text=True, timeout=20)
+        self.assertEqual(res.returncode, 0, res.stderr[:400])
+        r = json.loads(res.stdout)
+        self.assertEqual(r["loaded"], 2)
+        self.assertEqual(r["typed"], 1, "打字后列表容器里只剩匹配的作者")
+        self.assertEqual(r["count"], "匹配 1 / 共 2")
+        self.assertTrue(r["sakeeOnly"])
+        self.assertEqual(r["cleared"], 2, "清空搜索框后恢复全部")
+
+    def test_actions_cell_does_not_squeeze_author_name(self):
+        """作者行的操作格不得挤占作者名列（2026-12-20，加第 4 个按钮
+        「移出扫描」时实测）。
+
+        面板内容列固定 max-width:560px（.wrap），所以这张表在任何设备上
+        都只在 560px 内排版。操作格若是 auto 列，会按「4 个按钮排成一行」
+        占位（~400px），作者名列从 ~190px 缩到 ~106px。规则必须**无条件**
+        生效（放进 @media 的窄屏特例在宽屏设备上永远不触发）：操作格另起
+        一行占满整行，表头的空第 4 列隐藏。"""
+        css = self._html().split("<style>", 1)[1].split("</style>", 1)[0]
+        # 去掉所有 @media 块，只留无条件规则
+        base = re.sub(r"@media[^{]*\{(?:[^{}]*\{[^{}]*\})*[^{}]*\}", "", css)
+        self.assertRegex(
+            base, r"\.ptab\s*\{[^}]*grid-template-columns:\s*1\.7fr \.95fr \.7fr\s*;",
+            "作者表应是 3 列网格（操作格不再占第 4 列）")
+        self.assertRegex(
+            base, r"\.ptab > div:last-child\s*\{[^}]*grid-column:\s*1 / -1",
+            "操作格必须无条件另起一行占满整行")
+        self.assertRegex(
+            base, r"\.ptab\.hd > div:last-child\s*\{[^}]*display:\s*none",
+            "表头的空第 4 列应隐藏")
 
 
 if __name__ == "__main__":

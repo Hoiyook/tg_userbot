@@ -1008,6 +1008,41 @@ class ActionV2Test(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resp.status, 404)
         self.assertFalse(d2["ok"])
 
+    async def test_paw_author_remove_action(self):
+        """面板「移出扫描」（2026-12-20）：body.id →
+        pawchive.remove_scanned_author_reply；回执带 ❌ 如实判失败（404），
+        缺 id 报 400。"""
+        from tg_userbot import pawchive
+        seen = {}
+
+        def _fake(ref):
+            seen[ref] = seen.get(ref, 0) + 1
+            return ("🚫 已移出扫描「X」#3" if ref == "3"
+                    else "❌ 已扫作者里没有「9」")
+
+        with mock.patch.object(pawchive, "remove_scanned_author_reply",
+                               side_effect=_fake):
+            client = make_client()
+            await client.start_server()
+            try:
+                d1 = await _post_json(client, "/api/action/paw_author_remove",
+                                      {"id": "3"})
+                resp = await client.post("/api/action/paw_author_remove",
+                                         data=json.dumps({"id": "9"}))
+                d2 = await resp.json()
+                resp0 = await client.post("/api/action/paw_author_remove",
+                                          data=json.dumps({}))
+                d0 = await resp0.json()
+            finally:
+                await client.close()
+        self.assertTrue(d1["ok"])
+        self.assertEqual(d1["message"], "🚫 已移出扫描「X」#3")
+        self.assertEqual(d1["routed"], "paw_author_remove")
+        self.assertEqual(resp.status, 404)
+        self.assertFalse(d2["ok"])
+        self.assertEqual(d0["error"], "缺少作者 id")
+        self.assertEqual(seen, {"3": 1, "9": 1})
+
     async def test_health_and_now(self):
         from tg_userbot import health
         with mock.patch.object(health, "render_health",

@@ -86,10 +86,16 @@
   .hline { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:9px 12px;
            margin-bottom:7px; font-size:12px; color:var(--tx2); word-break:break-all; line-height:1.5;
            font-variant-numeric:tabular-nums; }
-  /* 作者回填情况表（2026-11-27）：4 列网格，手机窄屏压成两段式可读 */
-  .ptab { display:grid; grid-template-columns:1.7fr .95fr .7fr auto; gap:8px;
+  /* 作者回填情况表（2026-11-27）：3 列网格（作者 / 上次执行 / 最新帖），
+     操作按钮另起一行占满整行。面板内容列固定 max-width:560px（.wrap），
+     这张表在任何设备上都只在 560px 内排版——操作格若做 auto 列，会按
+     「4 个按钮排成一行」占位 ~400px，作者名列从 ~190px 缩到 ~106px
+     （2026-12-20 加第 4 个按钮「移出扫描」时实测） */
+  .ptab { display:grid; grid-template-columns:1.7fr .95fr .7fr; gap:8px;
           align-items:center; background:var(--card); border:1px solid var(--line);
           border-radius:10px; padding:8px 11px; margin-bottom:6px; }
+  .ptab > div:last-child { grid-column: 1 / -1; }
+  .ptab.hd > div:last-child { display: none; }
   .ptab.hd { background:transparent; border:0; padding:0 11px 2px; margin-bottom:2px;
              font-size:11px; color:var(--tx3); }
   .ptab .cell { font-size:11.5px; color:var(--tx3); font-variant-numeric:tabular-nums; }
@@ -312,7 +318,7 @@
   <section class="page" id="p-paw">
     <h2>当前状态（游标 / 节奏）</h2>
     <div id="pawCur"><div class="note">加载中…</div></div>
-    <h2>作者回填情况（全部 /paw_plan 作者）</h2>
+    <h2>作者回填情况（扫描作者）</h2>
     <div class="chips">
       <span class="chip" onclick="loadPawBackfill()">🔄 刷新</span>
       <span class="chip" onclick="runCmdDirect('/paw_backfill status')">🧩 补扫状态</span>
@@ -321,6 +327,20 @@
     <div class="note">按轮转顺序排列（最上面 3 个 = 下一批）。「执行」= 把该作者提到
       回填第一顺位，循环立即唤醒先跑他，其余作者顺序不变。
       上次执行带 ≈ 的，是首次启用表格时按历史游标推算的（之后为实测）。</div>
+    <!-- 扫描作者的 模糊查 / 增（2026-12-20）：搜索框本地筛下面的列表（不发
+         请求）；添加框执行既有 /paw_plan——重名时结果区会列出 名字#id 候选 -->
+    <div class="card">
+      <div class="row">
+        <input type="text" id="pawAuthorQ" placeholder="🔍 搜作者名或 ID（输入即筛）"
+               oninput="pawAuthorRerender()">
+      </div>
+      <div class="row" style="margin-top:8px">
+        <input type="text" id="pawPlanIn"
+               placeholder="＋ 作者名 / 名字#id / 创作者页链接（可加 since 日期）"
+               onkeydown="if(event.key==='Enter')pawPlanAdd()">
+        <button onclick="pawPlanAdd()">扫描并添加</button>
+      </div>
+    </div>
     <div id="pawAuthors"><div class="note">加载中…</div></div>
     <h2>当前执行</h2>
     <div class="note">实时进度：作者 / 本次已执行时长 / 当前执行到的帖子日期。
@@ -899,7 +919,8 @@ async function loadPawBackfill() {
       (c.deferred ? ' · <span style="color:var(--amber)">⏳ 该醒次被顺延'
         + '（撞人工扫描或重启）——游标没丢，下轮自动补</span>' : '') +
       '</div></div>';
-    document.getElementById("pawAuthors").innerHTML = renderPawAuthors(d.authors || []);
+    document.getElementById("pawAuthors").innerHTML =
+      renderPawAuthors(d.authors || [], d.removed || []);
     document.getElementById("pawRunning").innerHTML = renderPawRunning(d.running || {});
     document.getElementById("pawQueue").innerHTML = renderPawQueue(d.plan_queue || []);
   } catch (e) {
@@ -960,12 +981,41 @@ function renderPawRunning(r) {
   return head + row;
 }
 
+// 扫描作者的 增 / 删 / 模糊查（2026-12-20 owner）
+// 列表数据缓存在这里：搜索框输入即本地筛（不发请求），刷新后沿用关键词
+let _pawAuthors = [];
+let _pawRemoved = [];
+
 // 作者回填情况表（2026-11-27）：作者 / 上次执行成功 / 最新帖子 / 执行
-function renderPawAuthors(rows) {
-  if (!rows.length) return '<div class="note">还没有已扫作者（先 /paw_plan）</div>';
+// 2026-12-20：rows/removed 传入时更新缓存，不传（搜索框 oninput）时用缓存重筛
+function renderPawAuthors(rows, removed) {
+  if (rows !== undefined) _pawAuthors = rows || [];
+  if (removed !== undefined) _pawRemoved = removed || [];
+  const all = _pawAuthors;
+  const qEl = document.getElementById("pawAuthorQ");
+  const q = ((qEl && qEl.value) || "").trim().toLowerCase();
+  // 模糊查：作者名或 ID 的包含匹配，不区分大小写
+  const list = q
+    ? all.filter(a => (a.name || "").toLowerCase().includes(q) ||
+                       String(a.id || "").includes(q))
+    : all;
+  // 已移出扫描的作者：点名字 = 重新 /paw_plan 他（扫描即回到名单）
+  const tail = _pawRemoved.length
+    ? '<div class="note" style="margin:8px 0 0">已移出扫描（' + _pawRemoved.length +
+      '）——点名字重新扫描即加回：' + _pawRemoved.map(r =>
+        '<span class="chip mini" onclick="pawPlanReadd(\'' +
+        String(r.id).replace(/[^0-9A-Za-z_-]/g, "") + '\')">＋ ' +
+        esc(r.name || r.id) + '</span>').join(" ") + '</div>'
+    : "";
+  if (!all.length)
+    return '<div class="note">还没有扫描作者——在上面输入作者名点「扫描并添加」</div>' + tail;
+  const count = q ? '<div class="note" style="margin:0 0 8px">匹配 ' + list.length +
+                   ' / 共 ' + all.length + '</div>' : "";
+  if (!list.length)
+    return count + '<div class="note">没有匹配「' + esc(q) + '」的作者</div>' + tail;
   const head = '<div class="ptab hd"><div>作者</div><div>上次执行</div>' +
                '<div>最新帖</div><div></div></div>';
-  const body = rows.map(a => {
+  const body = list.map(a => {
     const last = a.last_run ? (a.seeded ? "≈" : "") + esc(a.last_run) : "—";
     const latest = a.latest_post ? esc(String(a.latest_post).slice(5)) : "—";
     const safeId = String(a.id).replace(/[^0-9A-Za-z_-]/g, "");
@@ -973,6 +1023,7 @@ function renderPawAuthors(rows) {
       ? '<button class="mini" onclick="pawAuthorOp(\'paw_author_resume\',\'' + safeId + '\')">▶ 恢复</button>'
       : '<button class="mini" onclick="pawAuthorOp(\'paw_author_pause\',\'' + safeId + '\')">⏸ 暂停</button>';
     const cancelBtn = '<button class="mini" onclick="pawAuthorOp(\'paw_cancel_queue\',\'' + safeId + '\')">🗑 取消排队</button>';
+    const removeBtn = '<button class="mini" onclick="pawAuthorRemove(\'' + safeId + '\')">✖ 移出扫描</button>';
     return '<div class="ptab">' +
       '<div class="nm wrap">' + esc(a.name) +
         (a.paused ? ' <span class="tag">⏸ 已暂停</span>' : "") +
@@ -981,21 +1032,65 @@ function renderPawAuthors(rows) {
       '<div class="cell">' + latest + '</div>' +
       '<div style="display:flex;gap:4px;flex-wrap:wrap">' +
         '<button class="mini" onclick="runPawAuthor(\'' + safeId +
-        '\')">执行</button>' + pauseBtn + cancelBtn + '</div>' +
+        '\')">执行</button>' + pauseBtn + cancelBtn + removeBtn + '</div>' +
     '</div>';
   }).join("");
-  return head + body;
+  return count + head + body + tail;
+}
+
+function pawAuthorName(id) {
+  const a = _pawAuthors.find(x => String(x.id) === String(id));
+  return a ? a.name : String(id);
+}
+
+// 搜索框 oninput：renderPawAuthors 只返回 HTML，这里负责写回列表容器
+// （2026-12-20 线上实测：直接把它挂在 oninput 上，返回值被丢弃，列表不动）
+function pawAuthorRerender() {
+  const el = document.getElementById("pawAuthors");
+  if (el) el.innerHTML = renderPawAuthors();
 }
 
 async function pawAuthorOp(op, id) {
+  // 2026-12-20：原生 confirm() 在 iOS PWA standalone 下被静默吞掉（点了没
+  // 反应，见文件管理器处注释）——「取消排队」改用页内弹窗
   if (op === 'paw_cancel_queue' &&
-      !confirm('取消该作者排队中的所有帖？（标 CANCELLED，不再下载）')) return;
+      !await fsModal({title: "取消排队",
+        body: "把「" + pawAuthorName(id) + "」排队中的帖全部标 CANCELLED（不再下载）？",
+        okText: "取消排队"})) return;
   try {
     const d = await api("/api/action/" + op, {method:"POST",
       body: JSON.stringify({id: id})});
     showResult(!!d.ok, d.message || d.error || "");
     loadPawBackfill();
   } catch (e) { showResult(false, String(e)); }
+}
+
+async function pawAuthorRemove(id) {
+  if (!await fsModal({title: "移出扫描",
+      body: "把「" + pawAuthorName(id) + "」移出扫描？以后回填轮巡不再扫他；" +
+            "已排队的帖照常下载，帖子记录和文件都不动。想加回：重新扫描他。",
+      okText: "移出"})) return;
+  await pawAuthorOp('paw_author_remove', id);
+}
+
+// 「增」= 执行既有 /paw_plan：作者名 / 名字#id / 创作者页链接，可带 since 日期；
+// 重名时 bot 的回复会列出 名字#id 候选（显示在结果区）
+async function pawPlanAdd() {
+  const el = document.getElementById("pawPlanIn");
+  const v = el ? (el.value || "").trim() : "";
+  if (!v) {
+    showResult(false, "先输入作者名（或 名字#id / 创作者页链接）");
+    if (el) el.focus();
+    return;
+  }
+  await runCmdDirect("/paw_plan " + v);
+  loadPawBackfill();
+}
+
+// 已移出的作者加回：用纯数字 id（名字里若带 all / since 之类会被当参数）
+async function pawPlanReadd(id) {
+  await runCmdDirect("/paw_plan " + String(id).replace(/[^0-9A-Za-z_-]/g, ""));
+  loadPawBackfill();
 }
 
 async function runPawAuthor(id) {
