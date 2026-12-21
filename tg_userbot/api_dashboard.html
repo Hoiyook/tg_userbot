@@ -96,6 +96,8 @@
           border-radius:10px; padding:8px 11px; margin-bottom:6px; }
   .ptab > div:last-child { grid-column: 1 / -1; }
   .ptab.hd > div:last-child { display: none; }
+  /* 「下载名额」行为空时（旧进程没有该字段）不占位 */
+  #pawSlots:empty { display: none; }
   .ptab.hd { background:transparent; border:0; padding:0 11px 2px; margin-bottom:2px;
              font-size:11px; color:var(--tx3); }
   .ptab .cell { font-size:11.5px; color:var(--tx3); font-variant-numeric:tabular-nums; }
@@ -918,7 +920,11 @@ async function loadPawBackfill() {
       '上次实际执行：' + (c.last_run_at ? esc(c.last_run_at) : "尚无记录") +
       (c.deferred ? ' · <span style="color:var(--amber)">⏳ 该醒次被顺延'
         + '（撞人工扫描或重启）——游标没丢，下轮自动补</span>' : '') +
-      '</div></div>';
+      '</div>' +
+      // 下载名额（2026-12-20）：8 个名额谁占了几个。停在回填页时每 5 秒由
+      // refreshPawSlots 就地更新这一行；旧进程没有该字段时为空（:empty 不占位）
+      '<div class="meta" style="margin-top:8px;font-size:13px" id="pawSlots">' +
+      renderPawSlots(c.inflight) + '</div></div>';
     document.getElementById("pawAuthors").innerHTML =
       renderPawAuthors(d.authors || [], d.removed || []);
     document.getElementById("pawRunning").innerHTML = renderPawRunning(d.running || {});
@@ -986,6 +992,50 @@ function renderPawRunning(r) {
 let _pawAuthors = [];
 let _pawRemoved = [];
 
+// 下载名额行（2026-12-20 owner：分别看到 8 个名额谁占了几个）。数据来自
+// current.inflight，与单作者在途上限是同一个计数口径；字段缺失（旧进程）
+// 时返回空串
+function renderPawSlots(infl) {
+  if (!infl) return "";
+  const max = infl.max || 0, total = infl.total || 0;
+  const idle = Math.max(0, max - total);
+  const parts = (infl.per_author || []).map(a =>
+    esc(a.name || a.id) + ' <b style="color:var(--tx)">' + a.n + '</b>');
+  if (idle) parts.push('空闲 <b style="color:var(--tx)">' + idle + '</b>');
+  const b = '<b style="color:var(--tx)">';
+  return '下载名额 ' + b + total + '/' + max + '</b>' +
+    (parts.length ? '：' + parts.join(' · ') : '') +
+    (infl.cap > 0 ? ' <span style="color:var(--tx3)">（单作者上限 ' + infl.cap +
+      '，别人没帖时可借回）</span>' : '');
+}
+
+// 作者行上的「在途 N」标记就地更新（不重画整张表——重画会把正要点的
+// 按钮换掉、打断搜索框输入）
+function updatePawInflightTags(per) {
+  const n = {};
+  (per || []).forEach(a => { n[String(a.id)] = a.n; });
+  document.querySelectorAll("#pawAuthors [data-ifl]").forEach(el => {
+    const k = n[el.getAttribute("data-ifl")];
+    if (k) { el.textContent = "在途 " + k; el.style.display = ""; }
+    else el.style.display = "none";
+  });
+}
+
+// 停在回填页时每 5 秒刷新名额行与在途标记（只动这两处）
+async function refreshPawSlots() {
+  const page = document.getElementById("p-paw");
+  if (!page || !page.classList.contains("on")) return;
+  try {
+    const d = await api("/api/paw_backfill");
+    if (!d.ok) return;
+    const infl = (d.current || {}).inflight;
+    const el = document.getElementById("pawSlots");
+    if (el) el.innerHTML = renderPawSlots(infl);
+    updatePawInflightTags((infl || {}).per_author);
+  } catch (e) { /* 下一个 5 秒再看 */ }
+}
+setInterval(refreshPawSlots, 5000);
+
 // 作者回填情况表（2026-11-27）：作者 / 上次执行成功 / 最新帖子 / 执行
 // 2026-12-20：rows/removed 传入时更新缓存，不传（搜索框 oninput）时用缓存重筛
 function renderPawAuthors(rows, removed) {
@@ -1027,6 +1077,9 @@ function renderPawAuthors(rows, removed) {
     return '<div class="ptab">' +
       '<div class="nm wrap">' + esc(a.name) +
         (a.paused ? ' <span class="tag">⏸ 已暂停</span>' : "") +
+        // 在途标记位常驻（data-ifl），refreshPawSlots 就地改它
+        ' <span class="tag t-run" data-ifl="' + safeId + '"' +
+        (a.inflight ? '>在途 ' + a.inflight + '</span>' : ' style="display:none"></span>') +
         (a.next ? ' <span class="tag t-run">下一批</span>' : "") + '</div>' +
       '<div class="cell">' + last + '</div>' +
       '<div class="cell">' + latest + '</div>' +

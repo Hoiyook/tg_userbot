@@ -1427,24 +1427,29 @@ def claim_next_pawchive_post(now=None, lease_seconds=None,
     return post
 
 
-def pawchive_inflight_creator_counts(post_ids):
-    """在途帖按作者计数 → {creator_id: 帖数}（单作者在途上限的判据）。
+def pawchive_inflight_by_creator(post_ids):
+    """在途帖按作者汇总 → [{creator_id, creator_name, n}]，多的在前
+    （单作者在途上限的判据 + 面板「下载名额」行的数据源）。
 
     只数给定的帖子行（worker 的 _INFLIGHT），不看 status——在途的真相源是
     worker 内存里的 _INFLIGHT；库里同为 PROCESSING 的还有租约未到期的僵尸
     行，混进来会把没在跑的作者误判成触顶。"""
     ids = [int(x) for x in (post_ids or ()) if x is not None]
     if not ids:
-        return {}
+        return []
 
     def do(conn):
         rows = _execute(
-            conn, "SELECT creator_id, COUNT(*) FROM pawchive_posts "
-                  "WHERE id IN (%s) GROUP BY creator_id"
+            conn, "SELECT creator_id, creator_name, COUNT(*) "
+                  "FROM pawchive_posts WHERE id IN (%s) "
+                  "GROUP BY creator_id, creator_name"
             % ",".join("?" * len(ids)), tuple(ids)).fetchall()
-        return {str(r[0]): int(r[1]) for r in rows}
+        out = [{"creator_id": str(r[0]), "creator_name": (r[1] or ""),
+                "n": int(r[2])} for r in rows]
+        out.sort(key=lambda x: (-x["n"], x["creator_id"]))
+        return out
 
-    return _read(do, "在途帖按作者计数")
+    return _read(do, "在途帖按作者汇总")
 
 
 def cancel_pawchive_pending_posts(creator_id, now=None):

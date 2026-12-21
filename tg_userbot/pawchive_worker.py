@@ -274,6 +274,18 @@ def _is_env_failure(exc):
 # ============================================================
 # 领取 / 释放
 # ============================================================
+def inflight_by_author():
+    """在途帖按作者汇总 → [{id, name, n}]，多的在前；无在途返回 []。
+
+    面板「下载名额」行与单作者在途上限共用这一个口径（_INFLIGHT 现查，
+    不另记平行账本）。DbUnavailable 向上抛，由调用方决定兜底。"""
+    if not _INFLIGHT:
+        return []
+    return [{"id": r["creator_id"], "name": r["creator_name"], "n": r["n"]}
+            for r in runtime_db.pawchive_inflight_by_creator(
+                sorted(_INFLIGHT))]
+
+
 def _capped_authors():
     """在途帖数达到单作者上限的作者集合
     （config.PAWCHIVE_MAX_INFLIGHT_PER_AUTHOR，0 = 关闭）。
@@ -284,12 +296,11 @@ def _capped_authors():
     if cap <= 0 or not _INFLIGHT:
         return set()
     try:
-        counts = runtime_db.pawchive_inflight_creator_counts(
-            sorted(_INFLIGHT))
+        rows = inflight_by_author()
     except runtime_db.DbUnavailable as e:
         logger.warning(f"🐾 在途帖按作者计数失败（本轮不设上限）：{e}")
         return set()
-    return {cid for cid, n in counts.items() if n >= cap}
+    return {r["id"] for r in rows if r["n"] >= cap}
 
 
 def claim_next_post():

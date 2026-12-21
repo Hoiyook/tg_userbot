@@ -410,5 +410,104 @@ class PawAuthorToolsGuardTest(unittest.TestCase):
             "表头的空第 4 列应隐藏")
 
 
+class PawSlotsGuardTest(unittest.TestCase):
+    """面板「下载名额」行（2026-12-20 owner：分别看到 8 个名额谁占了几个）。
+
+    数据来自 /api/paw_backfill 的 current.inflight（与单作者在途上限同一
+    个计数口径）。停在回填页时每 5 秒只更新这一行和作者行的「在途 N」
+    标记——不重画整张表（重画会把正要点的按钮换掉、打断输入）。
+    """
+
+    def _html(self):
+        return open(_HTML, encoding="utf-8").read()
+
+    def _node(self, script):
+        res = subprocess.run(["node", "-e", script], capture_output=True,
+                             text=True, timeout=20)
+        self.assertEqual(res.returncode, 0, res.stderr[:400])
+        return json.loads(res.stdout)
+
+    @unittest.skipUnless(_HAS_NODE, "node 不存在（跳过渲染求值）")
+    def test_slots_line_rendering(self):
+        fn = _extract_function(self._html(), "renderPawSlots")
+        r = self._node(
+            "const esc = s => String(s);\n" + fn +
+            "\nconst full = renderPawSlots({total: 8, max: 8, cap: 3,"
+            " per_author: [{id: '1', name: 'Yukino AI', n: 8}]});\n"
+            "const part = renderPawSlots({total: 3, max: 8, cap: 3,"
+            " per_author: [{id: 'a', name: '甲', n: 2},"
+            " {id: 'b', name: '乙', n: 1}]});\n"
+            "const off = renderPawSlots({total: 5, max: 8, cap: 0,"
+            " per_author: [{id: 'c', name: '丙', n: 5}]});\n"
+            "console.log(JSON.stringify({full, part, off,"
+            " none: renderPawSlots(), undef: renderPawSlots(undefined)}));\n")
+        self.assertIn("8/8", r["full"])
+        self.assertIn("Yukino AI <b", r["full"])
+        self.assertIn(">8</b>", r["full"])
+        self.assertIn("单作者上限 3", r["full"])
+        self.assertNotIn("空闲", r["full"], "名额占满时没有空闲")
+        self.assertIn("3/8", r["part"])
+        self.assertIn("空闲", r["part"])
+        self.assertIn(">5</b>", r["part"])
+        self.assertLess(r["part"].index("甲"), r["part"].index("乙"),
+                        "在途多的排前面")
+        self.assertIn("5/8", r["off"])
+        self.assertIn("空闲", r["off"])
+        self.assertNotIn("单作者上限", r["off"], "上限关闭时不显示上限说明")
+        self.assertEqual((r["none"], r["undef"]), ("", ""),
+                         "旧进程没有该字段时整行不显示")
+
+    @unittest.skipUnless(_HAS_NODE, "node 不存在（跳过渲染求值）")
+    def test_author_rows_carry_inflight_tags_and_update_in_place(self):
+        html = self._html()
+        r = self._node(
+            "const esc = s => String(s);\n"
+            "const els = {};\n"
+            "const mk = () => ({attrs: {}, style: {}, textContent: '',"
+            " getAttribute(k) { return this.attrs[k]; }});\n"
+            "const document = {getElementById: id => els[id] ||"
+            " (els[id] = {value: '', innerHTML: ''}),"
+            " querySelectorAll: () => globalThis.__tags};\n"
+            "let _pawAuthors = []; let _pawRemoved = [];\n"
+            + _extract_function(html, "renderPawAuthors") + "\n"
+            + _extract_function(html, "updatePawInflightTags") +
+            "\nconst rows = [{id: '1', name: '甲', inflight: 3},"
+            " {id: '2', name: '乙', inflight: 0}];\n"
+            "const html1 = renderPawAuthors(rows, []);\n"
+            "const tags = [...html1.matchAll(/<span class=\"tag t-run\""
+            " data-ifl=\"([^\"]+)\"([^>]*)>([^<]*)<\\/span>/g)]\n"
+            "  .map(m => { const e = mk(); e.attrs['data-ifl'] = m[1];"
+            " e.textContent = m[3];"
+            " e.style.display = /display:\\s*none/.test(m[2]) ? 'none' : '';"
+            " return e; });\n"
+            "globalThis.__tags = tags;\n"
+            "const out = {count: tags.length,"
+            " rendered: tags.map(e => [e.attrs['data-ifl'], e.textContent,"
+            " e.style.display])};\n"
+            "updatePawInflightTags([{id: '2', name: '乙', n: 1}]);\n"
+            "out.after = tags.map(e => [e.attrs['data-ifl'], e.textContent,"
+            " e.style.display]);\n"
+            "console.log(JSON.stringify(out));\n")
+        self.assertEqual(r["count"], 2, "每个作者行都有一个在途标记位")
+        self.assertEqual(r["rendered"],
+                         [["1", "在途 3", ""], ["2", "", "none"]])
+        self.assertEqual(r["after"],
+                         [["1", "在途 3", "none"], ["2", "在途 1", ""]],
+                         "就地更新：甲没了在途就隐藏，乙有了就显示")
+
+    def test_refresh_is_polite(self):
+        html = self._html()
+        self.assertTrue("setInterval(refreshPawSlots, 5000)" in html,
+                        "停在回填页时每 5 秒刷新名额行")
+        fn = _extract_function(html, "refreshPawSlots")
+        self.assertIn('"p-paw"', fn, "先确认停在回填页")
+        self.assertIn('classList.contains("on")', fn)
+        self.assertNotIn("renderPawAuthors(", fn,
+                         "定时刷新不得重画整张作者表")
+        self.assertIn("pawSlots", fn)
+        self.assertIn('id="pawSlots"', _extract_function(html, "loadPawBackfill"),
+                      "状态卡里有名额行的落点")
+
+
 if __name__ == "__main__":
     unittest.main()

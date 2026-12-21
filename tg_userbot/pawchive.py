@@ -1676,6 +1676,14 @@ def backfill_status_overview() -> dict:
     deferred = bool(next_batch and next_batch[0].get("overdue")
                     and not (last_run and last_run.get("ts", 0)
                          > now - PAWB_WAKE_HOURS * 3600))
+    # 下载名额（2026-12-20 owner：要在面板上看到 8 个名额谁占了几个）——
+    # 与单作者在途上限同一个口径（worker._INFLIGHT 现查）
+    try:
+        from . import pawchive_worker as _pw
+        inflight = _pw.inflight_by_author()
+    except Exception:
+        inflight = []
+    infl_map = {str(r["id"]): int(r["n"]) for r in inflight}
     # 作者表格（2026-11-27）：全部作者 × 上次执行成功 × 最新帖子 ×
     # 距下一批的位次（pos=0 即下一批；面板按 pos 升序展示）
     last_map = _seed_author_last(creators)
@@ -1697,6 +1705,7 @@ def backfill_status_overview() -> dict:
             "pos": pos,
             "next": pos < per,
             "paused": cid in paused_ids,
+            "inflight": infl_map.get(cid, 0),
         })
     authors.sort(key=lambda a: a["pos"])
     # 当前执行（2026-11-27 owner：面板去掉「执行计划」文本，改实时列表）
@@ -1724,6 +1733,13 @@ def backfill_status_overview() -> dict:
             "wake_hours": wake_h,
             "last_run_at": last_run_at,
             "deferred": deferred,
+            "inflight": {
+                "total": sum(infl_map.values()),
+                "max": int(config.PAWCHIVE_MAX_INFLIGHT_POSTS),
+                "cap": int(getattr(
+                    config, "PAWCHIVE_MAX_INFLIGHT_PER_AUTHOR", 0) or 0),
+                "per_author": inflight,
+            },
         },
         "next_batch": next_batch,
         "authors": authors,

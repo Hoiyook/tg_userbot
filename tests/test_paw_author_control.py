@@ -368,18 +368,50 @@ class PerAuthorInflightCapTest(_DbCase):
     def _ten(prefix=""):
         return [f"{prefix}{i}" for i in range(1, 11)]
 
-    def test_inflight_counts_by_creator(self):
+    def test_inflight_rows_by_creator(self):
         self.enqueue("A", "Alpha", ["1", "2", "3"])
         self.enqueue("B", "Beta", ["4", "5"])
         a1 = runtime_db.find_pawchive_posts_by_post_id("1")[0]["id"]
         a3 = runtime_db.find_pawchive_posts_by_post_id("3")[0]["id"]
         b4 = runtime_db.find_pawchive_posts_by_post_id("4")[0]["id"]
-        self.assertEqual(runtime_db.pawchive_inflight_creator_counts(
-            [a1, a3, b4]), {"A": 2, "B": 1})
+        # 多的在前；带作者名（面板「下载名额」行要显示名字）
+        self.assertEqual(runtime_db.pawchive_inflight_by_creator(
+            [b4, a3, a1]),
+            [{"creator_id": "A", "creator_name": "Alpha", "n": 2},
+             {"creator_id": "B", "creator_name": "Beta", "n": 1}])
+        self.assertEqual(runtime_db.pawchive_inflight_by_creator([]), [])
         self.assertEqual(
-            runtime_db.pawchive_inflight_creator_counts([]), {})
-        self.assertEqual(
-            runtime_db.pawchive_inflight_creator_counts([99999999]), {})
+            runtime_db.pawchive_inflight_by_creator([99999999]), [])
+
+    def test_worker_inflight_by_author(self):
+        self.enqueue("A", "Alpha", self._ten())
+        self.enqueue("B", "Beta", ["b1"])
+        self._claim(4)                       # A×3（上限）+ B×1
+        self.assertEqual(pawchive_worker.inflight_by_author(),
+                         [{"id": "A", "name": "Alpha", "n": 3},
+                          {"id": "B", "name": "Beta", "n": 1}])
+
+    def test_overview_reports_slot_usage(self):
+        """面板「下载名额」行的数据源：总数/上限/单作者上限 + 按作者明细；
+        作者表每行带在途数。"""
+        self.enqueue("A", "Alpha", self._ten())
+        self.enqueue("B", "Beta", ["b1"])
+        self._claim(4)
+        hist = os.path.join(self.dir, "h.jsonl")
+        with mock.patch.object(pawchive, "PAWB_HISTORY_FILE", hist), \
+                mock.patch.object(pawchive, "_load_pawb_state",
+                                  return_value={"cursor": 0}), \
+                mock.patch.object(pawchive, "_load_author_last",
+                                  return_value={}):
+            ov = pawchive.backfill_status_overview()
+        infl = ov["current"]["inflight"]
+        self.assertEqual((infl["total"], infl["max"], infl["cap"]),
+                         (4, config.PAWCHIVE_MAX_INFLIGHT_POSTS, 3))
+        self.assertEqual(infl["per_author"],
+                         [{"id": "A", "name": "Alpha", "n": 3},
+                          {"id": "B", "name": "Beta", "n": 1}])
+        by = {a["id"]: a for a in ov["authors"]}
+        self.assertEqual((by["A"]["inflight"], by["B"]["inflight"]), (3, 1))
 
     def test_author_yields_slots_after_three(self):
         self.enqueue("A", "Alpha", self._ten())
@@ -426,7 +458,7 @@ class PerAuthorInflightCapTest(_DbCase):
         self.enqueue("A", "Alpha", self._ten())
         self._claim(3)
         with mock.patch.object(
-                runtime_db, "pawchive_inflight_creator_counts",
+                pawchive_worker, "inflight_by_author",
                 side_effect=runtime_db.DbUnavailable("库忙")):
             self.assertEqual(self._creators(self._claim(1)), ["A"])
 
