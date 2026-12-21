@@ -35,7 +35,8 @@ Failed——UA/cookie/impersonate 都救不了，yt-dlp 必须显式 ``--proxy "
 想找回文件需清掉 archive 里该 BV 行，跳过提示带指引）。新增数 = archive
 行数差（精确）。合集逐视频间 --sleep-interval 2（B站 429 风控严格）。
 
-**纪律**：后台 task（防重入 + 完成通知，与 /x 同款）；串行执行；
+**纪律**：后台 task（防重入 + 完成通知，与 /x 同款）；单集/合集各一条
+车道并发（2026-12-21），车道内串行；
 无 cookie 时 yt-dlp 不带 --cookies（游客直连实测可下 480P）。
 """
 import asyncio
@@ -78,21 +79,31 @@ def is_transient_error(err):
     return str(err or "").startswith(TRANSIENT_ERR_PREFIX)
 
 
-_BILI_RUNNING = {}   # 在途进度视图（yt-dlp 输出解析线程实时写；非锁——
-                     # 串行由 worker 队列保证；/api/status 读它渲染进度条）
+# 在途进度视图按车道各一份（worker.running：yt-dlp 输出回调线程实时写；
+# status_text / api_server /api/status 读 running_list() 渲染进度条）
 
 # ── SerialTaskWorker 接线（2026-11-05 迁移：内存锁+待办位 → DB 队列）──
 # 排队/重试/租约/重启恢复全部收进 bili_tasks 表（runtime_db.TaskDomain），
-# 与 wnacg/asmr 同一套实战语义；_BILI_RUNNING 只承担进度展示。
+# 与 wnacg/asmr 同一套实战语义；worker.running 只承担进度展示。
 from . import runtime_db   # noqa: E402
 from .task_worker import SerialTaskWorker, retry_tail   # noqa: E402
 
 
+_LANE_KINDS = {"video": ("video",), "playlist": ("合集", "系列")}
+
+
 class _BiliWorker(SerialTaskWorker):
+    """B站下载 worker——两条车道各一个实例并发跑（2026-12-21 owner：
+    一个合集下载太慢会卡住其他链接）：playlist 车道领合集/系列、video
+    车道领单集。"""
+
     name = "📺 bili"
 
-    def __init__(self):
+    def __init__(self, lane="video"):
         super().__init__()
+        self.lane = lane
+        self.kinds = _LANE_KINDS[lane]
+        self.running = {}        # 本车道在途进度视图（yt-dlp 回调线程实时写）
         self.poll_seconds = 5.0
         self.idle_sleep = 5.0    # 任务间 5s 间隔（防 429，原待办 kick 语义）
         # 周期租约回收（租约 900s）：此前只有启动回收——重启若发生在租约内，
@@ -100,7 +111,8 @@ class _BiliWorker(SerialTaskWorker):
         self.recover_seconds = 300.0
 
     def startup_banner(self):
-        return ("📺 bili worker 已启动（串行一次一条，任务间 5s，"
+        lane_txt = "单集" if self.lane == "video" else "合集/系列"
+        return (f"📺 bili worker[{lane_txt}] 已启动（串行一次一条，任务间 5s，"
                 "yt-dlp archive 增量去重）")
 
     def recover_periodic(self):
@@ -111,7 +123,15 @@ class _BiliWorker(SerialTaskWorker):
         return terminate_children()
 
     def claim(self):
-        return runtime_db.BILI_TASKS.claim_next()
+        kinds = self.kinds
+        where = "kind IN (%s)" % ",".join("?" * len(kinds))
+        task = runtime_db.BILI_TASKS.claim_next(where=where, params=kinds)
+        if task is None:
+            # 未分类任务（b23 短链/旧队列）：领来在 process 里解析并写回
+            # kind；不属于本车道就放回 PENDING，由另一条车道按 kind 领走
+            task = runtime_db.BILI_TASKS.claim_next(
+                where="COALESCE(kind, '') = ''")
+        return task
 
     def release(self, task):
         return runtime_db.BILI_TASKS.release(task["url"])
@@ -124,7 +144,6 @@ class _BiliWorker(SerialTaskWorker):
 
     async def process(self, task):
         from . import notify
-        global _BILI_RUNNING
         raw = task["url"]
         # 延迟解析（b23 短链/合集归属在领取时才展开——排队不被解析阻断）
         url, kind, err = parse_input(raw)
@@ -147,12 +166,17 @@ class _BiliWorker(SerialTaskWorker):
             return
         label = _label_for(url, kind)
         runtime_db.BILI_TASKS.update(raw, kind=kind, label=label)
-        _BILI_RUNNING = {"label": label, "kind": kind,
-                         "started": time.time(), "pct": 0.0}
+        if kind not in self.kinds:
+            # 未分类任务领到了另一条车道（或探测结果变了）：kind/label 已
+            # 回填，放回 PENDING 让对应车道领走——不下载、不通知
+            runtime_db.BILI_TASKS.release(raw)
+            return
+        self.running = {"label": label, "kind": kind,
+                        "started": time.time(), "pct": 0.0}
         playlist = kind in ("合集", "系列")
         try:
             self.inner_task = asyncio.ensure_future(
-                asyncio.to_thread(run_bili, url, playlist))
+                asyncio.to_thread(run_bili, url, playlist, self.running))
             try:
                 ok, note = await self.inner_task
             except asyncio.CancelledError:
@@ -182,12 +206,12 @@ class _BiliWorker(SerialTaskWorker):
                 from .history import append_history
                 append_history(
                     f"{time.strftime('%Y-%m-%d %H:%M:%S')} | B站 | "
-                    f"{label} | {_BILI_RUNNING.get('elapsed', '?')} | "
+                    f"{label} | {self.running.get('elapsed', '?')} | "
                     "来源：B站下载")
                 where = ("落盘 B站/<UP主>/<合集名>/"
                          if playlist else "落盘 B站/<UP主>/")
                 text = (f"📺 B站 下载完成：{label}"
-                        f"（{_BILI_RUNNING.get('elapsed', '?')}）\n"
+                        f"（{self.running.get('elapsed', '?')}）\n"
                         f"{where}（CD2 会自动备份上 115）")
             else:
                 note = note or "下载失败"
@@ -201,10 +225,12 @@ class _BiliWorker(SerialTaskWorker):
                 pass
         finally:
             self.inner_task = None
-            _BILI_RUNNING = {}
+            self.running = {}
 
 
-_WORKER = _BiliWorker()
+_WORKER = _BiliWorker("video")              # 单集车道
+_PLAYLIST_WORKER = _BiliWorker("playlist")  # 合集/系列车道
+_WORKERS = (_WORKER, _PLAYLIST_WORKER)
 
 
 def _retry_tail(raw, outcome):
@@ -223,29 +249,40 @@ def _label_for(url, kind):
 
 
 async def bili_worker_loop():
-    """常驻循环（app.py create_task 持强引用；与 wnacg_worker_loop 同款）。"""
-    await _WORKER.run()
+    """常驻循环（app.py create_task 持强引用）：单集/合集两条车道并发跑。"""
+    await asyncio.gather(_WORKER.run(), _PLAYLIST_WORKER.run())
 
 
 def release_inflight():
     """停机兜底：外层在协程取消后再调一次（幂等）。"""
-    return _WORKER.release_inflight()
+    ok = False
+    for w in _WORKERS:
+        ok = w.release_inflight() or ok
+    return ok
+
+
+def running_list():
+    """在途进度视图列表（两条车道各最多一条）。"""
+    return [w.running for w in _WORKERS if w.running]
 
 
 def bili_stop():
-    """/bili stop：取消在途并标 FAILED 终态（不自动重试），worker 继续消费。
+    """/bili stop：取消所有在途任务并标 FAILED 终态（不自动重试），
+    两条车道（单集/合集）都停，worker 继续消费队列。
 
     与旧语义差异（2026-11-05 迁移）：旧=放弃任务需重发链接；新=任务标失败
     可 /bili retry <id> 重投；队列后续任务不受影响自动继续。
 
     动作收在 SerialTaskWorker.request_user_stop（置停止信号 → terminate
     yt-dlp → 取消包装任务）。"""
-    if not _BILI_RUNNING:
+    active = [(w, dict(w.running)) for w in _WORKERS if w.running]
+    if not active:
         return "ℹ️ 没有 B站 下载在跑"
-    label = _BILI_RUNNING.get("label", "?")
-    _WORKER.request_user_stop()
+    labels = "".join(f"「{r.get('label', '?')}」" for _, r in active)
+    for w, _ in active:
+        w.request_user_stop()
     left = runtime_db.BILI_TASKS.count(status="PENDING")
-    return (f"🛑 已停止「{label}」（不再自动重试，/bili retry <id> 可重投）；"
+    return (f"🛑 已停止{labels}（不再自动重试，/bili retry <id> 可重投）；"
             f"队列剩 {left} 条继续自动跑")
 
 
@@ -488,25 +525,28 @@ def _classify_note(out):
     return None
 
 
-def run_bili(url, playlist=False):
+def run_bili(url, playlist=False, running=None):
     """同步下载单个视频/合集（后台 task 的线程体）。返回 (ok, note)。
 
     新增数 = archive 行数差（精确：每个新下完的 BV 恰好记一行；重复
-    链接命中 archive 零新增——单视频命中时 note 带跳过说明）。"""
+    链接命中 archive 零新增——单视频命中时 note 带跳过说明）。
+    running：本条车道的在途进度 dict（worker.running；不传则丢弃）。"""
+    if running is None:
+        running = {}
     os.makedirs(os.path.join(_bili_root()), exist_ok=True)
     archive_before = _archive_count()
 
     def on_line(line):
         m = re.search(r"\[download\]\s+(\d+(?:\.\d+)?)%", line)
         if m:
-            _BILI_RUNNING["pct"] = float(m.group(1))
+            running["pct"] = float(m.group(1))
         pm = re.search(r"\[download\] Downloading item (\d+) of (\d+)", line)
         if pm:
-            _BILI_RUNNING["item"] = int(pm.group(1))
-            _BILI_RUNNING["item_count"] = int(pm.group(2))
+            running["item"] = int(pm.group(1))
+            running["item_count"] = int(pm.group(2))
         for key in ("Destination:", "Merger:", "has already been downloaded"):
             if key in line:
-                _BILI_RUNNING["last"] = line.rsplit("/", 1)[-1][:60]
+                running["last"] = line.rsplit("/", 1)[-1][:60]
 
     try:
         acct = account_info()
@@ -526,7 +566,7 @@ def run_bili(url, playlist=False):
     code, tail, out = _run_proc(_ytdlp_cmd(url, playlist=playlist), on_line,
                                 timeout=timeout, tag="bili")
     m, s = divmod(int(time.monotonic() - started), 60)
-    _BILI_RUNNING["elapsed"] = f"{m}分{s:02d}秒"
+    running["elapsed"] = f"{m}分{s:02d}秒"
     note = _classify_note(out)
     if note:
         notes.append(note)
@@ -557,26 +597,28 @@ def run_bili(url, playlist=False):
 
 def status_text():
     """进度（内存视图）+ 队列（DB 真相源）合一状态。"""
-    head = ""
-    if _BILI_RUNNING:
-        label = _BILI_RUNNING.get("label", "?")
-        started = _BILI_RUNNING.get("started")
+    heads = []
+    for running in running_list():
+        label = running.get("label", "?")
+        started = running.get("started")
         elapsed = ""
         if started:
             m, s = divmod(int(time.time() - started), 60)
             elapsed = f"｜已跑 {m}分{s:02d}秒"
-        item = _BILI_RUNNING.get("item")
-        item_count = _BILI_RUNNING.get("item_count")
+        item = running.get("item")
+        item_count = running.get("item_count")
         if item is not None and item_count:
             head = (f"📺 B站 下载进行中：{label}\n"
-                    f"第 {item}/{item_count} 个，当前 {pct_text(_BILI_RUNNING)}"
+                    f"第 {item}/{item_count} 个，当前 {pct_text(running)}"
                     f"{elapsed}")
         else:
             head = (f"📺 B站 下载进行中：{label}\n进度 "
-                    f"{pct_text(_BILI_RUNNING)}{elapsed}")
-        last = _BILI_RUNNING.get("last", "")
+                    f"{pct_text(running)}{elapsed}")
+        last = running.get("last", "")
         if last:
             head += f"\n最新：{last}"
+        heads.append(head)
+    head = "\n".join(heads)
     try:
         rows = runtime_db.BILI_TASKS.list(limit=12)
     except Exception as e:
@@ -660,20 +702,22 @@ def _extract_bili_url(text):
 
 
 def _submit(arg):
-    """提交链接入队（DB 队列，worker 串行领取；重复链接任何状态都拒）。
+    """提交链接入队（DB 队列，worker 按车道领取；重复链接任何状态都拒）。
 
     文本+链接混合形态自动抽链接；b23 短链需网络解析（延迟到 worker
     领取时）；其余形态本地正则预检——收藏夹/专栏等不支持形态当场
     友好报错，不入队后失败。"""
     arg_norm = _extract_bili_url(arg) or str(arg or "").strip()
+    kind = None
     if "b23.tv" not in arg_norm:
-        _, _, err = parse_input(arg_norm)
+        _norm, kind, err = parse_input(arg_norm)
         if err:
             return f"❌ {err}"
-    if runtime_db.BILI_TASKS.enqueue(arg_norm):
+    payload = {"kind": kind} if kind else {}
+    if runtime_db.BILI_TASKS.enqueue(arg_norm, **payload):
         pos = runtime_db.BILI_TASKS.count(status="PENDING")
         return (f"📺 已入队（第 {pos} 位）：{arg_norm[:50]}\n"
-                "串行执行（任务间 5s 防风控）；完成会通知。"
+                "单集/合集各一条车道并发（车道内任务间 5s 防风控）；完成会通知。"
                 "进度随时 /bili 查看")
     row = runtime_db.BILI_TASKS.get(arg_norm) or {}
     st, rid = row.get("status", "?"), row.get("id", "?")
@@ -684,7 +728,7 @@ def _submit(arg):
 
 
 async def auto_reply(text):
-    """收藏夹直接发 B站链接（无 /bili 前缀）→ 自动入队（worker 串行）。"""
+    """收藏夹直接发 B站链接（无 /bili 前缀）→ 自动入队（worker 按车道）。"""
     return "🔗 已自动识别 B站链接（/bili 可省略）\n" + _submit(text)
 
 

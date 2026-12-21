@@ -4523,15 +4523,23 @@ class TaskDomain:
 
         _write(do, f"回填 {self.what}")
 
-    def claim_next(self, now=None, lease_seconds=900):
-        """领一条到期 PENDING → PROCESSING（乐观锁）；没有返回 None。"""
+    def claim_next(self, now=None, lease_seconds=900, where=None,
+                   params=()):
+        """领一条到期 PENDING → PROCESSING（乐观锁）；没有返回 None。
+
+        where/params（可选）：额外 SQL 条件（占位符 ? 与 params 对应）——
+        bili 双车道按 kind 分流用；不传即全量 FIFO（原行为）。"""
         now = _now(now)
 
         def do(conn):
-            row = _execute(
-                conn, f"SELECT id FROM {self.table} WHERE status=? AND "
-                "(next_retry_at IS NULL OR next_retry_at<=?) "
-                "ORDER BY id LIMIT 1", (self.PENDING, now)).fetchone()
+            sql = (f"SELECT id FROM {self.table} WHERE status=? AND "
+                   "(next_retry_at IS NULL OR next_retry_at<=?) ")
+            args = [self.PENDING, now]
+            if where:
+                sql += f"AND ({where}) "
+                args.extend(params)
+            sql += "ORDER BY id LIMIT 1"
+            row = _execute(conn, sql, tuple(args)).fetchone()
             if row is None:
                 return None
             cur = _execute(

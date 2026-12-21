@@ -646,12 +646,20 @@ async function refresh() {
         esc(p.url) + '</div><div class="dt">B站 待办 · 第 ' + (i+1) +
         ' 位</div></div><span class="tag t-wait">排队</span></div>');
     });
-    if (d.bili && d.bili.label)
-      live.push('<div class="task"><div class="name">📺 B站 ' + esc(d.bili.label) +
-        (d.bili.item ? "（第 " + esc(d.bili.item) + " 个）" : "") + '</div>' +
-        '<div class="bar"><i style="width:' + (d.bili.pct||0) + '%"></i></div>' +
-        '<div class="meta"><span>串行下载中</span><span class="pct">' +
-        (d.bili.pct||0) + '%</span></div></div>');
+    // B站 双车道（2026-12-21）：单集/合集各一条车道并发，running 是列表；
+    // 旧后端（重启前）只给顶层 label 时回落成单卡
+    const biliRuns = (d.bili && d.bili.running) ||
+      (d.bili && d.bili.label ? [d.bili] : []);
+    biliRuns.forEach(r => {
+      const lane = (r.kind === "合集" || r.kind === "系列") ? "合集" : "单集";
+      live.push('<div class="task"><div class="name">📺 B站[' + lane + '] ' +
+        esc(r.label || "") +
+        (r.item ? "（第 " + esc(r.item) +
+          (r.item_count ? "/" + esc(r.item_count) : "") + " 个）" : "") + '</div>' +
+        '<div class="bar"><i style="width:' + (r.pct||0) + '%"></i></div>' +
+        '<div class="meta"><span>' + lane + '下载中</span><span class="pct">' +
+        (r.pct||0) + '%</span></div></div>');
+    });
     // 等待队列：排队的任务跟在在途后面（最多 5 条 + 折叠汇总）
     const waiting = d.queue || [];
     waiting.slice(0, 5).forEach(t => {

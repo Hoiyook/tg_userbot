@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -30,8 +31,10 @@ class _DbTestCase(unittest.TestCase):
         runtime_db._CONN = None
         self.dbpath = os.path.join(self._td, "tg.db")
         runtime_db.init_db(self.dbpath)
-        bili_dl._WORKER._stop = False
-        bili_dl._WORKER._stop_flag = False
+        for w in bili_dl._WORKERS:
+            w._stop = False
+            w._stop_flag = False
+            w.running = {}
         self.addCleanup(self._cleanup)
 
     def _cleanup(self):
@@ -364,7 +367,6 @@ class RunBiliTest(unittest.TestCase):
                   mock.patch.object(config, "BILIBILI_COOKIE", "")):
             p.start()
             self.addCleanup(p.stop)
-        self.addCleanup(setattr, bili_dl, "_BILI_RUNNING", {})
 
     def _fake_run(self, code=0, stdout=""):
         def fake(cmd, on_line=None, timeout=None, tag=None):
@@ -379,16 +381,18 @@ class RunBiliTest(unittest.TestCase):
                "[download]  87.9% of ~10MiB\n"
                "[Merger] Merging formats into "
                "/dl/B站/UP主/2026-10-29_BV1x_test.mp4\n")
+        running = {}
         with mock.patch.object(bili_dl, "_run_proc",
                                side_effect=self._fake_run(0, out)), \
              mock.patch.object(bili_dl, "account_info",
                                return_value=(True, 1, "UP主")):
-            ok, note = bili_dl.run_bili("https://www.bilibili.com/video/BV1x")
+            ok, note = bili_dl.run_bili("https://www.bilibili.com/video/BV1x",
+                                        running=running)
         self.assertTrue(ok)
         self.assertIn("大会员", note)
         self.assertIn("UP主", note)
-        self.assertGreaterEqual(bili_dl._BILI_RUNNING.get("pct", 0), 87.9)
-        self.assertIn("elapsed", bili_dl._BILI_RUNNING)
+        self.assertGreaterEqual(running.get("pct", 0), 87.9)
+        self.assertIn("elapsed", running)
 
     def test_failure_carries_tail(self):
         with mock.patch.object(bili_dl, "_run_proc",
@@ -513,7 +517,6 @@ class PlaylistRunTest(unittest.TestCase):
                   mock.patch.object(config, "BILIBILI_COOKIE", "")):
             p.start()
             self.addCleanup(p.stop)
-        self.addCleanup(setattr, bili_dl, "_BILI_RUNNING", {})
 
     def _fake_run_appending(self, code, archive_lines_to_add, stdout=""):
         """yt-dlp 替身：边输出边往 archive 记 BV（模拟真实下载节奏）。"""
@@ -534,16 +537,17 @@ class PlaylistRunTest(unittest.TestCase):
                "[download] Downloading item 2 of 3\n")
         fake = self._fake_run_appending(
             0, ["youtube BV1new1\n", "youtube BV1new2\n"], out)
+        running = {}
         with mock.patch.object(bili_dl, "_run_proc", side_effect=fake), \
              mock.patch.object(bili_dl, "account_info",
                                return_value=(True, 0, "UP主")):
-            ok, note = bili_dl.run_bili(url, playlist=True)
+            ok, note = bili_dl.run_bili(url, playlist=True, running=running)
         self.assertTrue(ok)
         self.assertIn("本次新增 2 个", note)
         self.assertIn("累计 3 个", note)
         self.assertIn("普通账号", note)
-        self.assertEqual(bili_dl._BILI_RUNNING.get("item"), 2)
-        self.assertEqual(bili_dl._BILI_RUNNING.get("item_count"), 3)
+        self.assertEqual(running.get("item"), 2)
+        self.assertEqual(running.get("item_count"), 3)
 
     def test_interrupted_reports_partial_and_resume_hint(self):
         url = "https://space.bilibili.com/1/channel/seriesdetail?sid=9"
@@ -559,21 +563,23 @@ class PlaylistRunTest(unittest.TestCase):
         self.assertIn("重跑同链接自动续", note)
 
     def test_status_shows_item_progress(self):
-        bili_dl._BILI_RUNNING = {"label": "合集sid9", "kind": "合集",
-                                 "started": time.time(), "pct": 55.0,
-                                 "item": 3, "item_count": 57}
+        w = bili_dl._PLAYLIST_WORKER
+        w.running = {"label": "合集sid9", "kind": "合集",
+                     "started": time.time(), "pct": 55.0,
+                     "item": 3, "item_count": 57}
         try:
             text = bili_dl.status_text()
             self.assertIn("合集sid9", text)
             self.assertIn("第 3/57 个", text)
         finally:
-            bili_dl._BILI_RUNNING = {}
+            w.running = {}
 
 
 class CommandTest(_DbTestCase):
 
     def tearDown(self):
-        bili_dl._BILI_RUNNING = {}
+        for w in bili_dl._WORKERS:
+            w.running = {}
 
     def test_command_detect_and_usage(self):
         self.assertTrue(bili_dl.is_bili_command("/bili"))
@@ -601,15 +607,16 @@ class CommandTest(_DbTestCase):
         self.assertIsNotNone(row)
 
     def test_status_running_shows_pct(self):
-        bili_dl._BILI_RUNNING = {"label": "BV1x", "started": time.time() - 65,
-                                 "pct": 42.5, "last": "xxx.mp4"}
+        w = bili_dl._WORKER
+        w.running = {"label": "BV1x", "started": time.time() - 65,
+                     "pct": 42.5, "last": "xxx.mp4"}
         try:
             text = bili_dl.status_text()
             self.assertIn("BV1x", text)
             self.assertIn("42%", text)
             self.assertIn("1分", text)
         finally:
-            bili_dl._BILI_RUNNING = {}
+            w.running = {}
 
     def test_notify_on_completion(self):
         """worker.process 完成链：DONE + 完成通知 + 进度视图清空。"""
@@ -629,7 +636,7 @@ class CommandTest(_DbTestCase):
         self.assertEqual(runtime_db.BILI_TASKS.get("BV1x")["status"], "DONE")
         self.assertEqual(len(notes), 1)
         self.assertIn("下载完成", notes[0])
-        self.assertEqual(bili_dl._BILI_RUNNING, {})
+        self.assertEqual(bili_dl._WORKER.running, {})
 
     def test_invalid_url_marks_failed_terminal(self):
         """无法识别的链接 → FAILED 终态（不自动重试）。"""
@@ -934,3 +941,168 @@ class QueuePersistenceTest(_DbTestCase):
         self.assertEqual(row["status"], "PENDING")
 
 
+class DualLaneTest(_DbTestCase):
+    """双车道（2026-12-21 owner：合集太慢、卡住其他链接——合集/系列一条
+    车道、单集一条车道，两条并发；kind 未知的任务（b23 短链/旧队列）领到后
+    由 process 解析、写回 kind，不属于本车道就放回给另一条车道）。"""
+
+    def _enqueue(self, url, kind=None):
+        if kind is None:
+            runtime_db.BILI_TASKS.enqueue(url)
+        else:
+            runtime_db.BILI_TASKS.enqueue(url, kind=kind)
+
+    def test_claim_filters_by_kind(self):
+        """每条车道先领自己 kind 的任务（合集/系列 vs 单集）。"""
+        self._enqueue("c1", "合集")
+        self._enqueue("v1", "video")
+        self._enqueue("s1", "系列")
+        vw = bili_dl._BiliWorker("video")
+        pw = bili_dl._BiliWorker("playlist")
+        self.assertEqual(vw.claim()["url"], "v1")
+        self.assertEqual(pw.claim()["url"], "c1")
+        self.assertEqual(pw.claim()["url"], "s1")
+        self.assertIsNone(pw.claim())
+        self.assertIsNone(vw.claim())
+
+    def test_claim_falls_back_to_unclassified(self):
+        """本车道没有可领的时领未分类的（kind 为空）任务。"""
+        self._enqueue("u1")
+        vw = bili_dl._BiliWorker("video")
+        row = vw.claim()
+        self.assertEqual(row["url"], "u1")
+
+    def test_unclassified_wrong_lane_is_returned_to_other_lane(self):
+        """未分类任务解析后属于别车道：写回 kind/label 并放回 PENDING，
+        不下载、不通知；另一条车道按 kind 领走。"""
+        self._enqueue("u1")
+        pw = bili_dl._BiliWorker("playlist")
+        task = pw.claim()
+        self.assertEqual(task["url"], "u1")
+        notes = []
+
+        async def fake_notify(text):
+            notes.append(text)
+
+        with mock.patch.object(
+                bili_dl, "parse_input",
+                return_value=("https://www.bilibili.com/video/BV1x",
+                              "video", None)), \
+             mock.patch.object(bili_dl, "run_bili") as run, \
+             mock.patch("tg_userbot.notify.notify_user", fake_notify):
+            asyncio.run(pw.process(task))
+        run.assert_not_called()
+        self.assertEqual(notes, [], "转交另一车道不应发通知")
+        row = runtime_db.BILI_TASKS.get("u1")
+        self.assertEqual(row["kind"], "video")
+        self.assertEqual(row["label"], "BV1x")
+        self.assertEqual(row["status"], "PENDING")
+        self.assertEqual(pw.running, {})
+        vw = bili_dl._BiliWorker("video")
+        self.assertEqual(vw.claim()["url"], "u1")
+
+    def test_submit_stores_kind(self):
+        """_submit：非 b23 链接已调 parse_input 校验——顺手把 kind 入库，
+        新任务直接分好车道。"""
+        url = "https://space.bilibili.com/1/channel/collectiondetail?sid=9"
+        with mock.patch.object(bili_dl, "parse_input",
+                               return_value=(url, "合集", None)):
+            out = asyncio.run(bili_dl.command_reply("/bili " + url))
+        self.assertIn("已入队", out)
+        self.assertEqual(runtime_db.BILI_TASKS.get(url)["kind"], "合集")
+
+    def test_b23_submit_kind_stays_null(self):
+        """b23 短链仍延迟解析（入队时 kind 为空）。"""
+        out = asyncio.run(bili_dl.command_reply("/bili https://b23.tv/xyz"))
+        self.assertIn("已入队", out)
+        row = runtime_db.BILI_TASKS.get("https://b23.tv/xyz")
+        self.assertIsNotNone(row)
+        self.assertFalse(row.get("kind"))
+
+    def test_two_lanes_run_concurrently(self):
+        """合集在跑不挡单集：bili_worker_loop 同时跑两条车道。"""
+        self._enqueue("c1", "合集")
+        self._enqueue("v1", "video")
+        release = threading.Event()
+        ran = []
+
+        def fake_run(url, playlist=False, running=None):
+            ran.append((url, playlist))
+            release.wait(5)
+            return True, ""
+
+        def fake_parse(raw):
+            if raw == "c1":
+                return ("https://space.bilibili.com/1/channel/"
+                        "collectiondetail?sid=9", "合集", None)
+            return "https://www.bilibili.com/video/BV1x", "video", None
+
+        async def go():
+            loop = asyncio.ensure_future(bili_dl.bili_worker_loop())
+            try:
+                for _ in range(200):
+                    if len(ran) >= 2:
+                        break
+                    await asyncio.sleep(0.02)
+                got = sorted(ran)
+                release.set()
+                for _ in range(100):
+                    if (runtime_db.BILI_TASKS.get("c1")["status"] == "DONE"
+                            and runtime_db.BILI_TASKS.get("v1")["status"]
+                            == "DONE"):
+                        break
+                    await asyncio.sleep(0.02)
+                return got
+            finally:
+                loop.cancel()
+                try:
+                    await loop
+                except asyncio.CancelledError:
+                    pass
+
+        with mock.patch.object(bili_dl, "run_bili", side_effect=fake_run), \
+             mock.patch.object(bili_dl, "parse_input", side_effect=fake_parse):
+            got = asyncio.run(go())
+        self.assertEqual(got, sorted([
+            ("https://space.bilibili.com/1/channel/"
+             "collectiondetail?sid=9", True),
+            ("https://www.bilibili.com/video/BV1x", False)]))
+        self.assertEqual(runtime_db.BILI_TASKS.get("c1")["status"], "DONE")
+        self.assertEqual(runtime_db.BILI_TASKS.get("v1")["status"], "DONE")
+
+    def test_stop_stops_both_lanes(self):
+        """两个车道都在跑时 /bili stop 都停，并列出各自标签。"""
+        workers = (bili_dl._WORKER, bili_dl._PLAYLIST_WORKER)
+        saved = [(w, dict(w.running), w._stop_flag) for w in workers]
+        for w, label in zip(workers, ("BV1x", "合集sid9")):
+            w.running = {"label": label, "started": time.time()}
+            w._stop_flag = False
+        self.addCleanup(lambda: [
+            (setattr(w, "running", r), setattr(w, "_stop_flag", f))
+            for w, r, f in saved])
+        with mock.patch.object(bili_dl, "terminate_children",
+                               return_value=0):
+            out = bili_dl.bili_stop()
+        self.assertIn("BV1x", out)
+        self.assertIn("合集sid9", out)
+        self.assertIn("继续自动跑", out)
+        self.assertTrue(workers[0]._stop_flag)
+        self.assertTrue(workers[1]._stop_flag)
+
+    def test_status_and_running_list_show_both_lanes(self):
+        """两条车道同时在跑：status_text 与 running_list 都能看到。"""
+        workers = (bili_dl._WORKER, bili_dl._PLAYLIST_WORKER)
+        saved = [(w, dict(w.running)) for w in workers]
+        self.addCleanup(lambda: [setattr(w, "running", r) for w, r in saved])
+        workers[0].running = {"label": "BV1x", "kind": "video",
+                              "started": time.time(), "pct": 12.0}
+        workers[1].running = {"label": "合集sid9", "kind": "合集",
+                              "started": time.time(), "pct": 55.0,
+                              "item": 3, "item_count": 57}
+        got = bili_dl.running_list()
+        self.assertEqual(sorted(r["label"] for r in got),
+                         ["BV1x", "合集sid9"])
+        text = bili_dl.status_text()
+        self.assertIn("BV1x", text)
+        self.assertIn("合集sid9", text)
+        self.assertIn("第 3/57 个", text)

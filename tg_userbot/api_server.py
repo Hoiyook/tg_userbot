@@ -627,8 +627,11 @@ def build_status() -> dict:
         disk_free_gb = None
     try:
         from . import bili_dl as _bili
-        bili = dict(getattr(_bili, "_BILI_RUNNING", {}) or {})
-        bili["pending"] = _bili.bili_pending_list()   # DB 队列 PENDING 行
+        runs = _bili.running_list()          # 双车道（单集/合集）在途列表
+        bili = {"running": runs,
+                "pending": _bili.bili_pending_list()}   # DB 队列 PENDING 行
+        if runs:                              # 兼容旧字段（单卡旧渲染读顶层）
+            bili.update(runs[0])
     except Exception:
         bili = {}
     try:

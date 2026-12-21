@@ -2864,6 +2864,37 @@ class ChromeQueueDetailUrlTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(hit[0].get("when"))
 
 
+class BiliStatusDualLaneTest(unittest.TestCase):
+    """B站 双车道状态（2026-12-21）：/api/status 的 bili 带 running 列表
+    （单集/合集两条车道各最多一条），面板据此同时渲染多张进度卡。"""
+
+    def test_build_status_bili_running_list(self):
+        from tg_userbot import bili_dl
+        saved = [(w, dict(w.running)) for w in bili_dl._WORKERS]
+        bili_dl._WORKER.running = {"label": "BV1x", "kind": "video",
+                                   "started": time.time(), "pct": 12.0}
+        bili_dl._PLAYLIST_WORKER.running = {"label": "合集sid9",
+                                            "kind": "合集",
+                                            "started": time.time(),
+                                            "pct": 55.0}
+        try:
+            with mock.patch.object(api_server.stats, "load_events",
+                                   side_effect=AssertionError), \
+                 mock.patch("tg_userbot.runtime_db.events_since",
+                            return_value=[]):
+                d = api_server.build_status()
+        finally:
+            for w, r in saved:
+                w.running = r
+        bili = d.get("bili") or {}
+        self.assertEqual(
+            sorted(x["label"] for x in bili.get("running", [])),
+            ["BV1x", "合集sid9"])
+        # 兼容旧字段（第一条在途的顶层字段仍在）
+        self.assertEqual(bili.get("label"), "BV1x")
+        self.assertIn("pending", bili)
+
+
 class BatchNoFullEventScanTest(unittest.TestCase):
     """2026-12-04 CPU 事故回归：面板每 2 秒轮询的 /api/status、/api/pastes
     曾全量装载事件流（3 万条逐条 JSON 解析），CPU 烧满把事件循环饿死。

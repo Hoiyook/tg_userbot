@@ -509,5 +509,17 @@ class PawSlotsGuardTest(unittest.TestCase):
                       "状态卡里有名额行的落点")
 
 
+class BiliDualLaneCardGuardTest(unittest.TestCase):
+    """B站双车道进度卡（2026-12-21）：/api/status 的 bili.running 是列表
+    （单集/合集各最多一条）——面板必须遍历渲染，不再只认单个 d.bili.label。"""
+
+    def test_dashboard_renders_bili_running_list(self):
+        html = open(_HTML, encoding="utf-8").read()
+        self.assertTrue("d.bili.running" in html,
+                        "面板未读取 bili.running 列表（双车道无法同时显示）")
+        self.assertTrue("B站[" in html, "进度卡应标出车道（单集/合集）")
+        self.assertNotIn("串行下载中", html, "旧单车道文案残留")
+
+
 if __name__ == "__main__":
     unittest.main()
