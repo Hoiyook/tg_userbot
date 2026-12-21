@@ -878,25 +878,24 @@ def enqueue_plan_pending(name):
     持久化到 runtime/paw_plan_pending.json，重启不丢。
     返回 (生效名, 队列位置文案)。"""
     name = str(name or "").strip()
-    state.PAW_PLAN_PENDING = name
     q = [x for x in _load_plan_pending() if str(x).strip()]  # 顺带清历史垃圾
     if name and name in q:
         # 重复提交不重复入队（2026-11-27：面板要展示位次，重复条目会骗人）
         pos = q.index(name) + 1
-        _save_plan_pending(q)
+        _queue_set(q)
         return name, f"已在待扫描队列第 {pos} 位（不重复入队）"
     if not name:
         # 空作者名不入队（2026-11-27 实测：裸 /paw_plan 撞锁后把 "" 塞
         # 进 FIFO，白耗一次锁释放的 kick）
-        _save_plan_pending(q)
+        _queue_set(q)
         return "", "空作者名不入队"
     q.append(name)
     if len(q) > _PLAN_PENDING_MAX:
         dropped = len(q) - _PLAN_PENDING_MAX
         q = q[-_PLAN_PENDING_MAX:]
-        _save_plan_pending(q)
+        _queue_set(q)
         return name, f"队列超上限淘汰 {dropped} 条"
-    _save_plan_pending(q)
+    _queue_set(q)
     pos = len(q)   # 队列位置（含本次）
     return name, f"已排队（第 {pos} 位）"
 
@@ -908,8 +907,13 @@ state.PAW_PLAN_PENDING = state.PAW_PLAN_QUEUE[0] if state.PAW_PLAN_QUEUE else ""
 
 def take_plan_pending() -> str:
     """取走队头作者（FIFO；无则空串）。历史遗留的空串垃圾顺带清掉——
-    每次锁释放的 kick 只有一发，不能被垃圾条目白耗。"""
-    q = state.PAW_PLAN_QUEUE or _load_plan_pending()
+    每次锁释放的 kick 只有一发，不能被垃圾条目白耗。
+
+    队列文件是唯一真相源（2026-12-21 事故）：此前优先读内存镜像
+    state.PAW_PLAN_QUEUE，而 enqueue 只写文件不更新镜像——面板「置顶」
+    之后入队的「Only4u Art | R1ver AI」被旧镜像（只含队头）在 take 回写
+    时静默抹掉。现在总是从文件读，镜像只做展示垫片。"""
+    q = _load_plan_pending()
     name = ""
     while q:
         head = q.pop(0)

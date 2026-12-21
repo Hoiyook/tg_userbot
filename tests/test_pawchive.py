@@ -1014,6 +1014,29 @@ class PlanPendingTest(unittest.TestCase):
         self.assertEqual(pawchive.take_plan_pending(), "作者C")
         self.assertEqual(pawchive.take_plan_pending(), "")
 
+    def test_enqueue_after_promote_does_not_lose_later_items(self):
+        """置顶（面板）后再入队，take 不能吞掉后来的条目（2026-12-21 事故：
+        12:24 plan Snaksil → 12:25 面板置顶（_queue_set 把内存镜像设成
+        [Snaksil]）→ 12:30 plan「Only4u Art | R1ver AI」只写了文件、没更新
+        内存镜像 → 13:29 take_plan_pending 拿旧镜像 pop 后把剩余空队列回写
+        文件 → Only4u 静默丢失）。"""
+        pawchive.enqueue_plan_pending("作者A")
+        pawchive.promote_plan_pending("作者A")   # 置顶 → _queue_set 改内存镜像
+        pawchive.enqueue_plan_pending("作者B")   # 这条只在文件里
+        self.assertEqual(pawchive._load_plan_pending(), ["作者A", "作者B"])
+        self.assertEqual(pawchive.take_plan_pending(), "作者A")
+        self.assertEqual(pawchive._load_plan_pending(), ["作者B"],
+                         "后入队的作者B不能被旧内存镜像抹掉")
+        self.assertEqual(pawchive.take_plan_pending(), "作者B")
+
+    def test_queue_file_is_source_of_truth_after_external_edit(self):
+        """队列文件被别处改了（例如人工/另一路径），take 应以文件为准。"""
+        pawchive.enqueue_plan_pending("作者A")
+        import json as _json
+        _json.dump(["作者B"], open(pawchive._PLAN_PENDING_FILE, "w"))
+        self.assertEqual(pawchive.take_plan_pending(), "作者B")
+        self.assertEqual(pawchive.take_plan_pending(), "")
+
     def test_empty_name_not_enqueued_and_junk_drained(self):
         """裸 /paw_plan 不往 FIFO 塞空串；历史空串垃圾一次 take 清完
         （2026-11-27 实测：空条目白耗一次锁释放的 kick，真作者卡到
