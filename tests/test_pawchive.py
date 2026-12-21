@@ -968,15 +968,8 @@ class PlanPendingTest(unittest.TestCase):
                                      self._file)
         self._pf.start()
         self.addCleanup(self._pf.stop)
-        self._saved = (pawchive.state.PAW_PLAN_PENDING,
-                       pawchive.state.PAW_PLAN_QUEUE)
-        pawchive.state.PAW_PLAN_PENDING = ""
-        pawchive.state.PAW_PLAN_QUEUE = []
-
     def tearDown(self):
         self._pf.stop()
-        (pawchive.state.PAW_PLAN_PENDING,
-         pawchive.state.PAW_PLAN_QUEUE) = self._saved
 
     def test_backfill_collision_enqueues(self):
         from tg_userbot import state
@@ -1048,7 +1041,6 @@ class PlanPendingTest(unittest.TestCase):
         self.assertEqual(pending, "")
         self.assertEqual(displaced, "空作者名不入队")
         # 一次 take 直接穿过垃圾拿到真作者，垃圾顺带清盘
-        pawchive.state.PAW_PLAN_QUEUE = pawchive._load_plan_pending()
         self.assertEqual(pawchive.take_plan_pending(), "作者A")
         self.assertEqual(pawchive.take_plan_pending(), "作者B")
         self.assertEqual(pawchive._load_plan_pending(), [])

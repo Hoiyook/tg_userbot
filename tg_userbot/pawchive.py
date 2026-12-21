@@ -900,19 +900,14 @@ def enqueue_plan_pending(name):
     return name, f"已排队（第 {pos} 位）"
 
 
-state.PAW_PLAN_QUEUE = _load_plan_pending()   # 启动恢复（重启不丢）
-# 兼容垫片：旧代码读 PAW_PLAN_PENDING 单名——取队列头（不动队列）
-state.PAW_PLAN_PENDING = state.PAW_PLAN_QUEUE[0] if state.PAW_PLAN_QUEUE else ""
-
-
 def take_plan_pending() -> str:
     """取走队头作者（FIFO；无则空串）。历史遗留的空串垃圾顺带清掉——
     每次锁释放的 kick 只有一发，不能被垃圾条目白耗。
 
-    队列文件是唯一真相源（2026-12-21 事故）：此前优先读内存镜像
-    state.PAW_PLAN_QUEUE，而 enqueue 只写文件不更新镜像——面板「置顶」
+    队列文件是唯一真相源（2026-12-21 事故）：此前还维护一份内存镜像
+    state.PAW_PLAN_QUEUE，但 enqueue 只写文件不更新镜像——面板「置顶」
     之后入队的「Only4u Art | R1ver AI」被旧镜像（只含队头）在 take 回写
-    时静默抹掉。现在总是从文件读，镜像只做展示垫片。"""
+    时静默抹掉。现在没有内存副本：读写一律落在 runtime/paw_plan_pending.json。"""
     q = _load_plan_pending()
     name = ""
     while q:
@@ -920,8 +915,6 @@ def take_plan_pending() -> str:
         if str(head).strip():
             name = str(head).strip()
             break
-    state.PAW_PLAN_QUEUE = q
-    state.PAW_PLAN_PENDING = q[0] if q else ""
     _save_plan_pending(q)
     return name
 
@@ -988,8 +981,6 @@ def plan_queue_view():
 
 
 def _queue_set(q):
-    state.PAW_PLAN_QUEUE = q
-    state.PAW_PLAN_PENDING = q[0] if q else ""
     _save_plan_pending(q)
 
 

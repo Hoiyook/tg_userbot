@@ -165,7 +165,6 @@ PAW_INPUT_STEP = ""            # search | cookie
 PAW_SEARCH_CANDIDATES = {}
 # 正在进行的 /paw plan 扫描的创作者摘要（None = 空闲）；/paw status 只读展示。
 PAW_SCAN_RUNNING = None
-PAW_PLAN_PENDING = ""   # /paw_plan 撞锁待办（单待办位，后写覆盖先写）
 # 扫描实时进度 {"started": monotonic, "stage": str, "detail": str}：
 # 分页拉取/收藏对比/入库各阶段更新（进度回调跑在线程池，只做字典赋值）；
 # /paw status 与 🐾 进度面板只读展示，扫描结束整字典清空。
