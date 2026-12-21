@@ -233,6 +233,37 @@ class CookieFileTest(unittest.TestCase):
         self.assertIn("CURRENT_FNVAL\t4048", body)
         self.assertNotIn("CURRENT_QUALITY\t16", body)
 
+    def test_concurrent_workers_do_not_clobber_tmp(self):
+        """双车道并发（2026-12-21）：两个 worker 线程同时调 build_cookie_file
+        时不能互踩同一个 .tmp（旧实现固定 out+'.tmp'：一个 os.replace 后
+        另一个 FileNotFoundError——线上合集任务实际炸过 20:45:42）。
+        barrier 把两个线程卡在 replace 前强制交错。"""
+        cookie = "SESSDATA=abc123; buvid3=BUV"
+        barrier = threading.Barrier(2, timeout=3)
+        orig_replace = os.replace
+        errors = []
+
+        def synced_replace(src, dst):
+            barrier.wait()
+            return orig_replace(src, dst)
+
+        def worker():
+            try:
+                bili_dl.build_cookie_file()
+            except Exception as e:
+                errors.append(e)
+
+        with mock.patch.object(config, "BILIBILI_COOKIE", cookie), \
+             mock.patch.object(bili_dl.os, "replace",
+                               side_effect=synced_replace):
+            threads = [threading.Thread(target=worker) for _ in range(2)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        self.assertEqual(errors, [], f"并发写 cookie 文件互踩：{errors}")
+        self.assertTrue(os.path.exists(bili_dl._cookie_path()))
+
 
 class AccountInfoTest(unittest.TestCase):
 

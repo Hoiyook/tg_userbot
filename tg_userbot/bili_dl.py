@@ -44,6 +44,7 @@ import json
 import os
 import re
 import shutil
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -344,10 +345,20 @@ def build_cookie_file():
     for n, v in kv.items():
         lines.append(f".bilibili.com\tTRUE\t/\tFALSE\t{NETSCAPE_EXPIRY}\t{n}\t{v}")
     out = _cookie_path()
-    tmp = out + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write("\n".join(lines) + "\n")
-    os.replace(tmp, out)
+    # 双车道并发（2026-12-21）：两个 worker 线程会同时调这里——固定
+    # ".tmp" 名互踩（一个 os.replace 后另一个 FileNotFoundError，线上合集
+    # 任务实际炸过）。每次用唯一临时名（同目录 os.replace 原子生效）。
+    tmp = f"{out}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+        os.replace(tmp, out)
+    except Exception:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
     return True, f"{len(kv)} 条（含画质档位 cookie）"
 
 
