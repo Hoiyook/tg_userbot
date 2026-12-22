@@ -329,6 +329,31 @@ class ApiPostTest(unittest.TestCase):
                          config.ACGDB_BASE + "/api/fs/list")
         self.assertEqual(fake.calls[0][1]["path"], "/x")
 
+    def test_non_ascii_referer_path_is_percent_encoded(self):
+        """2026-12-22 实发：2026-05 目录含日文/中文路径（Napoleon 前後腰振り…），
+        把原始非 ASCII 路径塞进 Referer 头 → httpx 构造 headers 时
+        UnicodeEncodeError（ascii codec），任务连续退避失败。Referer
+        必须 percent-encode 成 ASCII。"""
+        fake = _FakeHttpxClient([_FakeResp(json_data={
+            "code": 200, "message": "success", "data": {}})])
+        path = ("/3D/avharu/2026/2026-05/"
+                "Napoleon 前後腰振りBass Knight/"
+                "ファイル 1.mp4")
+        with mock.patch.object(acgdb_dl.httpx, "Client", fake.factory):
+            acgdb_dl.api_post_blocking(
+                "/api/fs/get", {"path": path}, referer_path=path,
+                cookie="C")
+        ref = fake.init_kwargs["headers"]["Referer"]
+        ref.encode("ascii")   # 必须是 ASCII，否则 httpx 直接 UnicodeEncodeError
+        self.assertIn("Napoleon%20", ref)
+        self.assertIn("%E5%89%8D%E5%BE%8C", ref)
+        self.assertNotIn("前後", ref)
+        # 中文目录名/空格同样编码
+        h = acgdb_dl._api_headers("/a b/中文.mp4", None)
+        h["Referer"].encode("ascii")
+        self.assertIn("a%20b", h["Referer"])
+        self.assertTrue(h["Referer"].startswith("https://acgdb.de/"))
+
     def test_403_html_raises_cf_blocked(self):
         fake = _FakeHttpxClient([_FakeResp(
             status_code=403, text="<!DOCTYPE html><title>Just a moment...</title>",

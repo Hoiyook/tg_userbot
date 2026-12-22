@@ -225,6 +225,10 @@ def _api_headers(referer_path, cookie):
     path = str(referer_path or "/")
     if not path.startswith("/"):
         path = "/" + path
+    # HTTP 头必须是 ASCII：站点路径可能含日文/中文/空格（2026-12-22 实发：
+    # 2026-05 的「Napoleon 前後腰振りBass Knight」→ httpx headers 构造
+    # 直接 UnicodeEncodeError）。percent-encode 后再进 Referer。
+    path = urllib.parse.quote(path, safe="/")
     h = {
         "User-Agent": config.ACGDB_USER_AGENT,
         "Accept": "application/json, text/plain, */*",
