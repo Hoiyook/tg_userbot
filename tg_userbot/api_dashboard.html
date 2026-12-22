@@ -660,6 +660,24 @@ async function refresh() {
         '<div class="meta"><span>' + lane + '下载中</span><span class="pct">' +
         (r.pct||0) + '%</span></div></div>');
     });
+    // acgdb 目录串行下载（/acg）：单串行，一条在途 + 待办行
+    (d.acgdb && d.acgdb.pending || []).forEach((p, i) => {
+      live.push('<div class="qrow"><div class="info"><div class="nm">' +
+        esc(p.label || p.path || "") + '</div><div class="dt">acgdb 待办 · 第 ' +
+        (i+1) + ' 位</div></div><span class="tag t-wait">排队</span></div>');
+    });
+    const acgRuns = (d.acgdb && d.acgdb.running) || [];
+    acgRuns.forEach(r => {
+      const sub = [];
+      if (r.total) sub.push("第 " + (r.index||0) + "/" + r.total + " 个");
+      if (r.file) sub.push(r.file);
+      live.push('<div class="task"><div class="name">🗂 acgdb ' +
+        esc(r.label || "") +
+        (r.total ? "（第 " + esc(r.index) + "/" + esc(r.total) + " 个）" : "") +
+        '</div><div class="bar"><i style="width:' + (r.pct||0) + '%"></i></div>' +
+        '<div class="meta"><span>' + esc(sub.join(" · ") || "下载中") +
+        '</span><span class="pct">' + Math.round(r.pct||0) + '%</span></div></div>');
+    });
     // 等待队列：排队的任务跟在在途后面（最多 5 条 + 折叠汇总）
     const waiting = d.queue || [];
     waiting.slice(0, 5).forEach(t => {
@@ -1767,6 +1785,10 @@ async function loadQueuesAll() {
         '<span class="chip mini" onclick="runCmdDirect(\'/asmr stop\')">⏸ 暂停</span>' +
         '<span class="chip mini" onclick="runCmdDirect(\'/asmr start\')">▶️ 恢复</span>' +
         '<span class="chip mini" onclick="runCmdDirect(\'/asmr retry all\')">↻ 重试</span>';
+      else if (nm === "acgdb") ops =
+        '<span class="chip mini" onclick="runCmdDirect(\'/acg stop\')">⏸ 暂停</span>' +
+        '<span class="chip mini" onclick="runCmdDirect(\'/acg start\')">▶️ 恢复</span>' +
+        '<span class="chip mini" onclick="runCmdDirect(\'/acg retry all\')">↻ 重试</span>';
       else if (nm === "pixeldrain") ops =
         '<span class="chip mini" onclick="runCmdDirect(\'/pd\')">📊 任务</span>';
       return '<div class="qrow"><div class="info"><div class="nm">' +
@@ -1785,6 +1807,7 @@ async function loadQueuesAll() {
 const QD_DOMAINS = [
   ["media", "📥", "媒体"], ["bili", "📺", "B站"], ["x", "🐦", "X"],
   ["pixiv", "🎨", "Pixiv"], ["wnacg", "📖", "wnacg"], ["asmr", "🎧", "asmr"],
+  ["acgdb", "🗂", "acgdb"],
   ["extract", "📦", "115解压"], ["pawchive", "🐾", "pawchive"],
   ["listener", "📡", "标签监听"], ["chrome", "🌐", "Chrome"],
   ["pd", "⚡", "pixeldrain"],

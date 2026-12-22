@@ -37,6 +37,7 @@ from . import pawchive
 from . import extract_worker
 from . import wnacg
 from . import asmr_dl
+from . import acgdb_dl
 from . import cmdq
 from . import health
 from . import ehentai
@@ -137,6 +138,7 @@ _COMMAND_SUBS = {
     "/115x": {"stop", "start", "retry", "del"},
     "/wnacg": {"retry", "del", "stop", "start"},
     "/asmr": {"retry", "del", "stop", "start"},
+    "/acg": {"retry", "del", "stop", "start", "login"},
     "/115dup": {"scan", "list", "show", "del", "report", "apply"},
     "/115inv": {"scan", "reset"},
 }
@@ -213,7 +215,7 @@ def _help_text():
     if config.IS_ANDROID:
         head += ("⚠️ Android 版不支持：/chrome* /cd2* /bili /x /pixiv "
                  "/paw* /wnacg /ehentai /dyu* /extract /shell "
-                 "/asmr /pd /115x\n")
+                 "/asmr /acg /pd /115x\n")
     return (
         head
         + "\n"
@@ -308,6 +310,8 @@ def _help_text():
         "/115x 状态｜/115x stop 暂停｜/115x start 恢复\n"
         "/wnacg <地址|aid> [作者] —— wnacg 漫画→115 漫画[/<作者>]→自动解压\n"
         "/asmr <asmr-300链接|RJ号> [only 关键词] —— 音声作品→本地 V1/asmr/RJ号/"
+        "\n"
+        "/acg <acgdb.de目录链接> —— 逐个串行下载目录下文件→本地 V1/acgdb/<目录>/\n"
         "/cmdq [成功|失败|待执行] —— 指令台账（离线回放执行情况）\n"
         "/ehentai <画廊URL> [作者] —— 种子优先，无种子走原包→漫画/作者\n"
         "/paw offline <磁链|种子> [作者] —— 离线到 漫画/<作者>/（缺省云下载）\n"
@@ -845,6 +849,12 @@ async def _handle_command_inner(event, cmd_text):
         # asmr-300/Kikoeru 音声：链接/RJ号入队，串行下载→本地 V1/asmr/
         logger.info(f"执行命令：{cmd_text[:60]}")
         await _reply(event, await asmr_dl.command_reply(cmd_text))
+        return True
+
+    if acgdb_dl.is_acg_command(cmd_text):
+        # acgdb.de 目录：链接入队，逐个串行下载→本地 V1/acgdb/
+        logger.info(f"执行命令：{cmd_text[:60]}")
+        await _reply(event, await acgdb_dl.command_reply(cmd_text))
         return True
 
     if pawchive.is_paw_command(cmd_text):

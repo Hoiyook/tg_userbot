@@ -101,6 +101,21 @@ def render_now() -> str:
     except Exception:
         lines.append("🎧 asmr：？（模块未载入）")
 
+    # ③.6 acgdb（目录串行下载）
+    try:
+        from . import acgdb_dl
+        runs = acgdb_dl.running_list()
+        if runs:
+            r = runs[0]
+            lines.append(
+                f"🗂 acgdb：{(r.get('label') or '')[:30]}"
+                f" 第 {r.get('index', 0)}/{r.get('total', 0)} 个"
+                f" {float(r.get('pct') or 0):.0f}%")
+        else:
+            lines.append("🗂 acgdb：空闲")
+    except Exception:
+        lines.append("🗂 acgdb：？（模块未载入）")
+
     # ④ 下载队列（主下载在途）
     try:
         actives = [v for v in (state.ACTIVE_DOWNLOADS or {}).values()]
@@ -139,10 +154,11 @@ def render_now() -> str:
         _q = lambda k: snap.get(k) or {"expired": 0, "due": 0,
                                        "recent_done": 0}
         exp = {k: _q(k)["expired"] for k in
-               ("extract", "pawchive", "listener", "wnacg", "asmr")
+               ("extract", "pawchive", "listener", "wnacg", "asmr", "acgdb")
                if _q(k)["expired"]}
         due = sum(_q(k)["due"] for k in
-                  ("extract", "pawchive", "listener", "wnacg", "asmr"))
+                  ("extract", "pawchive", "listener", "wnacg", "asmr",
+                   "acgdb"))
         if exp:
             lines.append(f"⚠️ 租约过期（自愈中）：{exp}")
         lines.append(f"待办合计 {due}"
@@ -261,6 +277,8 @@ def render_health() -> str:
         ql("监听任务", "listener")
         ql("wnacg", "wnacg")
         ql("asmr", "asmr")
+        if "acgdb" in snap:
+            ql("acgdb", "acgdb")
         dc = snap["download"]["counts"]
         row("下载队列", True, " ".join(f"{s}={n}" for s, n in
             sorted(dc.items())) or "空")
@@ -303,7 +321,7 @@ def decide_stall_signals(snap, now=None):
     out = []
     if not snap:
         return out
-    queues = ("extract", "pawchive", "listener", "wnacg", "asmr")
+    queues = ("extract", "pawchive", "listener", "wnacg", "asmr", "acgdb")
     # .get 兜底：假快照/旧库可能没有新队列键（向后兼容）
     blk = lambda k: snap.get(k) or {}
     due = sum(blk(k).get("due", 0) for k in queues)

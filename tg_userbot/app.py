@@ -50,6 +50,7 @@ from . import cmd_templates
 from . import extract_worker
 from . import wnacg
 from . import asmr_dl
+from . import acgdb_dl
 from . import bili_dl
 from . import x_dl as x_dl_mod
 from . import pd_dl
@@ -2062,6 +2063,7 @@ async def main():
     health_monitor_task = None
     pawb_task = None
     bili_task = None
+    acg_task = None
     x_task = None
     pix_task = None
     pd_watch_task = None
@@ -2071,6 +2073,8 @@ async def main():
         asmr_task = asyncio.create_task(asmr_dl.asmr_worker_loop())
         # bili 下载 worker（串行一次一条 → DB 队列，2026-11-05 迁移）
         bili_task = asyncio.create_task(bili_dl.bili_worker_loop())
+        # acgdb.de 目录串行下载 worker（/acg → acgdb_tasks）
+        acg_task = asyncio.create_task(acgdb_dl.acgdb_worker_loop())
         # X / Pixiv 下载 worker（同款 DB 队列，2026-11-05 迁移）
         x_task = asyncio.create_task(x_dl_mod.x_worker_loop())
         pix_task = asyncio.create_task(pixiv_dl_mod.pixiv_worker_loop())
@@ -2208,7 +2212,7 @@ async def main():
         for t in (main_serve_task, bot_keepalive_task, retry_sweeper_task,
                   reporter_task, listener_task, listener_worker_task,
                   wl_scan_task, history_recheck_task, wnacg_task, asmr_task,
-                  bili_task, x_task, pix_task, pd_watch_task,
+                  bili_task, acg_task, x_task, pix_task, pd_watch_task,
                   notify_replay_task,
                   cmdq_task, health_monitor_task,
                   pawchive_worker_task, api_task,
@@ -2219,7 +2223,7 @@ async def main():
         for t in (main_serve_task, bot_keepalive_task, retry_sweeper_task,
                   reporter_task, listener_task, listener_worker_task,
                   wl_scan_task, history_recheck_task, wnacg_task, asmr_task,
-                  bili_task, x_task, pix_task, pd_watch_task,
+                  bili_task, acg_task, x_task, pix_task, pd_watch_task,
                   notify_replay_task,
                   cmdq_task, health_monitor_task,
                   pawchive_worker_task, api_task,
@@ -2243,6 +2247,10 @@ async def main():
             bili_dl.release_inflight()
         except Exception as e:
             logger.warning(f"📺 bili 在途任务释放失败：{e}")
+        try:
+            acgdb_dl.release_inflight()
+        except Exception as e:
+            logger.warning(f"🗂 acgdb 在途任务释放失败：{e}")
         try:
             x_dl_mod.release_inflight()
         except Exception as e:

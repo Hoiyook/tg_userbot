@@ -491,7 +491,7 @@ REPORT_LISTEN = True
 # WAL 依赖 mmap 共享内存、在该文件系统上可能不可用；真机上若探测到 WAL 回落，
 # 可把 DB 挪到应用私有目录。注意：**只允许主进程写**，Chrome Agent 进程绝不
 # 能开连接（见 runtime_db 的「不做 import 期连接」）。
-RUNTIME_DB_SCHEMA_VERSION = 26  # v26：cmd_ledger + msg_date（跨客户端指令去重）
+RUNTIME_DB_SCHEMA_VERSION = 27  # v27：+ acgdb_tasks（/acg 目录串行下载）
 # v25：cmd_ledger + reply_text（指令审计）
 # v24：+ listener_rules（监听规则持久层，listen.json 降级为导出/导入接口）
 # 单条写事务等锁的上限（毫秒）与 SQLITE_BUSY/LOCKED 的有限重试（规格 §39：
@@ -1774,6 +1774,34 @@ ASMR_STALL_WINDOW_SECONDS = 60.0     # 下载流速看门狗：观测窗口
 ASMR_STALL_FLOOR_BYTES = 262144      # 窗口内低于此字节数 = CDN 涓流判死
 ASMR_DL_CHECK_SECONDS = 30.0         # 协程侧 .part 看门狗：轮询间隔
 ASMR_DL_STALL_SECONDS = 240.0        # .part 零增长超限（>内部合法静默窗）→ 弃线程重试
+
+# ---- acgdb.de 目录串行下载（/acg，2026-12-22 实测定稿）----
+# 站点是 OpenList（AList 分支）前端：目录/文件走 POST /api/fs/list 与
+# /api/fs/get（guest 可读），fs/get 返回 proxy.acgdb.de 的签名直链。
+# 两个硬约束（均已实测）：
+#   1) /api/* 挂 Cloudflare Turnstile：必须带 cf_clearance cookie，且由
+#      真浏览器（Chrome Agent 专用 profile）过一次验证后取 cookie 复用；
+#      过期/被拦 → 用 Chrome Agent CDP 点一下复选框重取。
+#   2) 签名 URL 绑定请求方 IP：API 请求与文件下载必须走同一出口——统一
+#      钉死 Hiddify 代理（与浏览器同 IP），绝不回落直连（否则 Invalid sign）。
+# 落盘 DATA_ROOT/acgdb/<站点目录路径>/（本地 V1，与 wnacg/pixeldrain 同级）。
+ACGDB_BASE = "https://acgdb.de"
+ACGDB_LOCAL_DIR = os.path.join(DATA_ROOT, "acgdb")
+ACGDB_PROXY = (os.environ.get("TG_ACGDB_PROXY")
+               or "http://127.0.0.1:12334").strip()
+ACGDB_USER_AGENT = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/158.0.0.0 Safari/537.36")
+ACGDB_SESSION_FILE = os.path.join(RUNTIME_DIR, "acgdb_session.json")
+ACGDB_THROTTLE_SECONDS = 2.0            # 相邻文件间隔（克制）
+ACGDB_FETCH_TIMEOUT_SECONDS = 25.0      # API 请求超时
+ACGDB_FILE_TIMEOUT_SECONDS = 60.0       # 单文件下载读超时（流式分块）
+ACGDB_MAX_ATTEMPTS = 5                  # 任务级失败重试上限
+ACGDB_RECOVER_SECONDS = 600             # 周期租约回收间隔（框架调度）
+ACGDB_STALL_WINDOW_SECONDS = 60.0       # 下载流速看门狗：观测窗口
+ACGDB_STALL_FLOOR_BYTES = 262144        # 窗口内低于此字节数 = 涓流判死
+ACGDB_CF_TIMEOUT_SECONDS = 45.0         # CDP 过 Turnstile 的最长等待
+ACGDB_PAGE_SIZE = 100                   # fs/list 每页条数
 EXTRACT_MAX_ATTEMPTS = 5            # 退避重试上限；超过转 TERMINAL（人工重投）
 EXTRACT_BACKOFF_BASE_SECONDS = 300  # 首败退避 5 分钟
 EXTRACT_BACKOFF_MAX_SECONDS = 7200  # 封顶 2 小时

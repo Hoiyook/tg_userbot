@@ -636,6 +636,14 @@ def build_status() -> dict:
     except Exception:
         bili = {}
     try:
+        from . import acgdb_dl as _acg
+        runs = _acg.running_list()
+        acgdb = {"running": runs, "pending": _acg.acgdb_pending_list()}
+        if runs:
+            acgdb.update(runs[0])
+    except Exception:
+        acgdb = {}
+    try:
         from . import chrome_client as _cc
         chrome_progress = _cc.read_progress()
     except Exception:
@@ -653,6 +661,7 @@ def build_status() -> dict:
             "listen": bool(getattr(state, "LISTEN_ENABLED", False)),
         },
         "bili": bili or None,
+        "acgdb": acgdb or None,
         "chrome_progress": chrome_progress,
         "stats": {
             "in_flight": len(state.ACTIVE_DOWNLOADS or {}),
@@ -1693,6 +1702,19 @@ async def handle_queues(request):
     except Exception as e:
         out.append({"name": "B站", "emoji": "📺", "error": str(e)[:80]})
 
+    # ②.5 acgdb（DB 域）
+    try:
+        from . import runtime_db
+        d = runtime_db.ACGDB_TASKS
+        out.append({"name": "acgdb", "emoji": "🗂",
+                    "pending": d.count(status="PENDING"),
+                    "running": d.count(status="PROCESSING"),
+                    "failed": d.count(status="FAILED"),
+                    "items": [(r.get("label") or r["path"])[:36]
+                              for r in d.list(status="PENDING", limit=5)]})
+    except Exception as e:
+        out.append({"name": "acgdb", "emoji": "🗂", "error": str(e)[:80]})
+
     # ③④ wnacg / asmr（DB 域）
     for name, emoji, fn in (("wnacg 漫画", "📖", "list_wnacg_tasks"),
                             ("asmr 音声", "🎧", "list_asmr_tasks")):
@@ -2130,6 +2152,11 @@ async def _qd_pixiv():
                           "/pixiv del {key}")
 
 
+async def _qd_acgdb():
+    return _qd_taskdomain(_td_acgdb(), "path", "/acg retry {key}",
+                          "/acg del {key}")
+
+
 _QUEUE_DETAIL_PROVIDER = {
     "media": _qd_media,
     "bili": _qd_bili,
@@ -2137,6 +2164,7 @@ _QUEUE_DETAIL_PROVIDER = {
     "pixiv": _qd_pixiv,
     "wnacg": _qd_wnacg,
     "asmr": _qd_asmr,
+    "acgdb": _qd_acgdb,
     "extract": _qd_extract,
     "pawchive": _qd_pawchive,
     "listener": _qd_listener,
@@ -2150,6 +2178,7 @@ _QUEUE_DETAIL_META = {
     "pixiv": ("🎨", "Pixiv"),
     "wnacg": ("📖", "wnacg"),
     "asmr": ("🎧", "asmr"),
+    "acgdb": ("🗂", "acgdb"),
     "extract": ("📦", "115 解压回传"),
     "pawchive": ("🐾", "pawchive"),
     "listener": ("📡", "标签监听"),
@@ -2171,6 +2200,11 @@ def _td_x():
 def _td_pixiv():
     from . import runtime_db
     return runtime_db.XI_TASKS
+
+
+def _td_acgdb():
+    from . import runtime_db
+    return runtime_db.ACGDB_TASKS
 
 
 async def _queue_problems():
@@ -2258,7 +2292,10 @@ async def _queue_problems():
                 ("X", runtime_db.XN_TASKS.list(status="FAILED", limit=5),
                  lambda r: r.get("label") or r["url"], "x"),
                 ("Pixiv", runtime_db.XI_TASKS.list(status="FAILED", limit=5),
-                 lambda r: r.get("label") or r["url"], "pixiv")):
+                 lambda r: r.get("label") or r["url"], "pixiv"),
+                ("acgdb", runtime_db.ACGDB_TASKS.list(status="FAILED",
+                                                      limit=5),
+                 lambda r: r.get("label") or r["path"], "acg")):
             for r in rows:
                 _add(name, labeler(r), "FAILED", r.get("attempts"),
                      r.get("next_retry_at"),

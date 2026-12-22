@@ -535,6 +535,23 @@ _SCHEMA = (
         PRIMARY KEY (idx)
     )
     """,
+    # v27：acgdb.de 目录串行下载队列（TaskDomain 域；key=规范化目录路径）
+    """CREATE TABLE IF NOT EXISTS acgdb_tasks (
+        id           INTEGER PRIMARY KEY AUTOINCREMENT,
+        path         TEXT NOT NULL UNIQUE,  -- 规范化站点路径（/3D/...）
+        label        TEXT,                  -- 展示名（去前导 / 的目录路径）
+        total_files  INTEGER NOT NULL DEFAULT 0,
+        done_files   INTEGER NOT NULL DEFAULT 0,
+        size_bytes   INTEGER,               -- 总字节（信息性）
+        status       TEXT NOT NULL,         -- PENDING/PROCESSING/DONE/FAILED
+        attempts     INTEGER NOT NULL DEFAULT 0,
+        next_retry_at INTEGER,
+        lease_until  INTEGER,
+        error        TEXT,
+        created_at   INTEGER NOT NULL,
+        updated_at   INTEGER NOT NULL
+    )
+    """,
     # v25：cmd_ledger 的 reply_text 列由 __init__ 迁移块带检查补列
     # v26：cmd_ledger 的 msg_date 列（跨客户端去重）同理由迁移块补
     # （ALTER 不幂等，不进本清单）。

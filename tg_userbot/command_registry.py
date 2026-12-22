@@ -49,6 +49,7 @@ ALL = (
 
     Command("115dup", "工具/系统", "/115dup scan|…|apply —— 115 查重＋审表执行（deleted/移动/重命名）", "115 全盘查重：/115dup scan|list|show|del；裸命令看最近结果", False),
     Command("115inv", "工具/系统", "/115inv scan [分钟] —— 115 全量清单（分类体检的前置）", "115 全量清单：/115inv scan [分钟]；裸命令看进度", False),
+    Command("acg", "工具/系统", "/acg <acgdb.de目录链接> —— 逐个串行下载目录下文件→本地 V1/acgdb/<目录>/", "acgdb 目录下载：/acg <目录链接>；裸命令看队列", True),
     Command("115x", "工具/系统", "/115x <115路径> —— 115 解压回传（拉压缩包→解压→回传+对账）", "115 解压回传：/115x <115路径>；裸命令看状态", True),
     Command("asmr", "工具/系统", "/asmr <asmr-300链接|RJ号> [only 关键词] —— 音声作品→本地 V1/asmr/RJ号/", "ASMR 音声：/asmr <asmr-300链接|RJ号> [only 关键词]；裸命令看队列", True),
     Command("bili", "工具/系统", "/bili <BV号|URL|b23短链|合集URL> —— B站视频/合集下载（archive 持久去重：单视频重发跳过、合集重跑只收新视频；画质按 cookie 账号档位，设置→🌐 B站Cookie）", "B站视频/合集下载：/bili <BV号|链接|合集URL>；裸命令看状态", True),
@@ -173,7 +174,7 @@ del Command  # 模块级只留 ALL 与查询函数（Command 类已完成使命�
 
 _ANDROID_PREFIX_FALLBACK = ("chrome", "cd2", "bili", "pixiv", "paw", "wnacg",
                             "ehentai", "dyu", "extract", "shell", "asmr",
-                            "pd", "115x")
+                            "pd", "115x", "acg")
 _ANDROID_EXACT = ("x", "sh", "up", "gum")
 
 

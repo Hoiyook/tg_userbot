@@ -567,6 +567,9 @@ def migrate() -> int:
         # 与主客户端 message id 编号不同，按消息日期合并）。
         _migrate_v26()
         logger.info("🗄 Runtime DB 迁移：v26（cmd_ledger + msg_date 跨客户端去重）")
+    if version < 27:
+        # v26 → v27：新增 acgdb_tasks（/acg 目录串行下载队列）。纯建表。
+        logger.info("🗄 Runtime DB 迁移：v27（+ acgdb_tasks acgdb 下载）")
     if version != target:
         set_schema_meta("schema_version", target)
         logger.info(f"🗄 Runtime DB schema 版本：{version or '（无）'} → {target}")
@@ -4368,6 +4371,8 @@ def queue_health_counts(now=None, recent_minutes=30):
                            done_col="updated_at")
         out["asmr"] = blk("asmr_tasks", done_status="DONE",
                           done_col="updated_at")
+        out["acgdb"] = blk("acgdb_tasks", done_status="DONE",
+                           done_col="updated_at")
         out["download"] = {"counts": counts(conn, "download_tasks",
                                             "state")}
         out["recent_dl_history"] = int(_execute(
@@ -4759,6 +4764,8 @@ XN_TASKS = TaskDomain(table="xn_tasks", key="target",
                       what="x 任务", emoji="🐦")
 XI_TASKS = TaskDomain(table="xi_tasks", key="target",
                       what="pixiv 任务", emoji="🎨")
+ACGDB_TASKS = TaskDomain(table="acgdb_tasks", key="path",
+                         what="acgdb 任务", emoji="🗂")
 
 
 # ============================================================
