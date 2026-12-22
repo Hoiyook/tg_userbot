@@ -452,9 +452,10 @@ class ListTreeTest(unittest.TestCase):
 # 下载：Range 续传 / 流速看门狗 / 签名失效 / 大小与 hash 对账
 # ============================================================
 class _RangeHandler(BaseHTTPRequestHandler):
-    DATA = bytes(range(256)) * 8  # 2048 字节
+    DATA = bytes(range(256)) * 4096  # 1 MiB（>512KB 分块，断连前已落盘）
     ranges = []
     stall_mode = {"on": False}
+    drop_first = {"armed": False, "dropped": False, "ranges": []}
 
     def log_message(self, *a):
         pass
@@ -480,27 +481,52 @@ class _RangeHandler(BaseHTTPRequestHandler):
         if self.path == "/data":
             rng = self.headers.get("Range")
             type(self).ranges.append(rng)
-            if rng and rng.startswith("bytes="):
-                start = int(rng[6:].split("-")[0])
-                if start >= len(self.DATA):
-                    self.send_response(416)
-                    self.end_headers()
-                    return
-                chunk = self.DATA[start:]
-                self.send_response(206)
-                self.send_header(
-                    "Content-Range",
-                    f"bytes {start}-{len(self.DATA) - 1}/{len(self.DATA)}")
-            else:
-                chunk = self.DATA
+            self._send_data(rng)
+            return
+        if self.path == "/drop":
+            # 模拟代理/远端中途掐断：首次响应声明完整 Content-Length，
+            # 只写 500 字节就断连接（httpx 抛 RemoteProtocolError）。
+            rng = self.headers.get("Range")
+            st = type(self).drop_first
+            st["ranges"].append(rng)
+            if st["armed"] and not st["dropped"] and not rng:
+                st["dropped"] = True
                 self.send_response(200)
-            self.send_header("Content-Type", "application/octet-stream")
-            self.send_header("Content-Length", str(len(chunk)))
-            self.end_headers()
-            self.wfile.write(chunk)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(len(self.DATA)))
+                self.end_headers()
+                self.wfile.write(self.DATA[:700000])
+                self.wfile.flush()
+                self.close_connection = True
+                try:
+                    self.connection.close()
+                except OSError:
+                    pass
+                return
+            self._send_data(rng)
             return
         self.send_response(404)
         self.end_headers()
+
+    def _send_data(self, rng):
+        if rng and rng.startswith("bytes="):
+            start = int(rng[6:].split("-")[0])
+            if start >= len(self.DATA):
+                self.send_response(416)
+                self.end_headers()
+                return
+            chunk = self.DATA[start:]
+            self.send_response(206)
+            self.send_header(
+                "Content-Range",
+                f"bytes {start}-{len(self.DATA) - 1}/{len(self.DATA)}")
+        else:
+            chunk = self.DATA
+            self.send_response(200)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Length", str(len(chunk)))
+        self.end_headers()
+        self.wfile.write(chunk)
 
 
 class DownloadTest(unittest.TestCase):
@@ -524,6 +550,8 @@ class DownloadTest(unittest.TestCase):
         self._p.start()
         self.addCleanup(self._p.stop)
         _RangeHandler.ranges = []
+        _RangeHandler.drop_first = {"armed": False, "dropped": False,
+                                    "ranges": []}
 
     def test_download_once_full_then_resume(self):
         part = os.path.join(self.dir, "a.part")
@@ -602,6 +630,56 @@ class DownloadTest(unittest.TestCase):
         self.assertEqual(size, len(_RangeHandler.DATA))
         self.assertEqual(len(calls), 2, "签名失效应重新 fs/get 一次")
         self.assertTrue(os.path.isfile(dest))
+
+    def test_download_file_blocking_transient_drop_resumes_with_range(self):
+        """2026-12-22 实发：下载 300MB 文件时代理/远端中途掐断连接
+        （RemoteProtocolError: peer closed connection...），此前直接算任务
+        失败、5 次后整任务 FAILED（2026-03 目录反复失败）。应在单文件内
+        自动重试并从 .part 断点 Range 续传。"""
+        dest = os.path.join(self.dir, "drop", "a.mp4")
+        _RangeHandler.drop_first = {"armed": True, "dropped": False,
+                                    "ranges": []}
+        with mock.patch.object(
+                acgdb_dl, "get_raw_url_blocking",
+                return_value=(self.base + "/drop", {})), \
+             mock.patch.object(acgdb_dl, "_FILE_RETRY_SLEEP", 0), \
+             mock.patch.object(acgdb_dl, "_SIGN_RETRY_SLEEP", 0):
+            size = acgdb_dl.download_file_blocking(
+                "/root/a.mp4", dest, len(_RangeHandler.DATA), {},
+                on_position=lambda p: None)
+        self.assertEqual(size, len(_RangeHandler.DATA))
+        with open(dest, "rb") as f:
+            self.assertEqual(f.read(), _RangeHandler.DATA)
+        self.assertFalse(os.path.exists(dest + ".part"))
+        st = _RangeHandler.drop_first
+        self.assertTrue(st["dropped"])
+        self.assertEqual(len(st["ranges"]), 2, "断连后必须自动重试一次")
+        self.assertIsNone(st["ranges"][0])
+        self.assertTrue((st["ranges"][1] or "").startswith("bytes="),
+                        st["ranges"])
+        self.assertGreater(int(st["ranges"][1][6:].split("-")[0]), 0)
+
+    def test_download_file_blocking_transient_zero_progress_limit(self):
+        """连续无进展的瞬时错误不能无限重试：达到上限抛给任务层。"""
+        import httpx
+        dest = os.path.join(self.dir, "lim", "a.mp4")
+
+        def boom(*a, **k):
+            raise httpx.RemoteProtocolError("peer closed connection")
+
+        with mock.patch.object(
+                acgdb_dl, "get_raw_url_blocking",
+                return_value=(self.base + "/data", {})), \
+             mock.patch.object(acgdb_dl, "_download_once", side_effect=boom), \
+             mock.patch.object(acgdb_dl, "_FILE_RETRY_SLEEP", 0), \
+             mock.patch.object(config, "ACGDB_FILE_RETRY_LIMIT", 3), \
+             mock.patch.object(acgdb_dl, "get_raw_url_blocking",
+                               return_value=(self.base + "/data", {})) as get:
+            with self.assertRaises(Exception):
+                acgdb_dl.download_file_blocking(
+                    "/root/a.mp4", dest, 2048, {},
+                    on_position=lambda p: None)
+        self.assertLessEqual(get.call_count, 2)
 
     def test_download_file_blocking_hash_mismatch_removes_part(self):
         dest = os.path.join(self.dir, "m", "a.mp4")

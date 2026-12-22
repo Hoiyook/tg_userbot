@@ -355,6 +355,7 @@ def get_raw_url_blocking(file_path, cookie=None):
 # 下载（Range 断点续传 + 大小/hash 对账）
 # ============================================================
 _SIGN_RETRY_SLEEP = 1.0
+_FILE_RETRY_SLEEP = 2.0
 
 
 def pick_hash(hash_info):
@@ -474,24 +475,55 @@ def download_file_blocking(file_path, dest, expected_size, hash_info=None,
         verify_hash_or_raise(part, hash_info or {})
         os.replace(part, dest)
         return int(expected_size)
-    tries = max(1, int(max_sign_retries))
-    last = None
-    for attempt in range(tries):
-        raw_url, fresh_hi = get_raw_url_blocking(file_path, cookie=cookie)
-        hi = hash_info if hash_info else fresh_hi
+    hi = hash_info or {}
+    raw_url = None
+    sign_fails = 0
+    sign_limit = max(1, int(max_sign_retries))
+    zero_progress_fails = 0
+    retry_limit = max(1, int(getattr(
+        config, "ACGDB_FILE_RETRY_LIMIT", 4)))
+    last_progress_size = (os.path.getsize(part)
+                          if os.path.isfile(part) else 0)
+    while True:
+        if raw_url is None:
+            raw_url, fresh_hi = get_raw_url_blocking(file_path,
+                                                     cookie=cookie)
+            if not hi:
+                hi = fresh_hi
         try:
             _download_once(raw_url, part, proxy=_proxy(),
                            on_position=on_position)
-            last = None
             break
         except SignExpiredError as e:
-            last = e
-            if attempt < tries - 1:
-                time.sleep(_SIGN_RETRY_SLEEP)
-                continue
-            raise RuntimeError(f"下载链接失效（重取签名仍失败）：{e}")
-    if last is not None:
-        raise RuntimeError(f"下载链接失效：{last}")
+            raw_url = None
+            sign_fails += 1
+            if sign_fails >= sign_limit:
+                raise RuntimeError(
+                    f"下载链接失效（重取签名仍失败）：{e}")
+            time.sleep(_SIGN_RETRY_SLEEP)
+        except (httpx.HTTPError, TimeoutError, ConnectionError) as e:
+            # 2026-12-22 实发：代理/远端下 300MB 文件时中途掐断连接
+            # （RemoteProtocolError: peer closed connection...）。此前
+            # 直接抛给任务层，5 次后整目录 FAILED；现在单文件内自动从
+            # .part 断点 Range 续传，只有连续无进展才放弃。
+            now_size = (os.path.getsize(part)
+                        if os.path.isfile(part) else 0)
+            if expected_size and now_size >= int(expected_size):
+                break   # 已下满：交给下面 size/hash 对账
+            if now_size > last_progress_size:
+                last_progress_size = now_size
+                zero_progress_fails = 0
+            else:
+                zero_progress_fails += 1
+            if zero_progress_fails >= retry_limit:
+                raise RuntimeError(
+                    f"下载反复中断（连续 {zero_progress_fails} 次无进展）："
+                    f"{type(e).__name__}: {e}")
+            logger.warning(
+                f"🗂 下载中断（{type(e).__name__}: {str(e)[:80]}），"
+                f"{now_size}/{expected_size} 字节，自动断点续传重试…")
+            time.sleep(_FILE_RETRY_SLEEP)
+            continue
     size = os.path.getsize(part) if os.path.isfile(part) else -1
     if expected_size and size != int(expected_size):
         try:
