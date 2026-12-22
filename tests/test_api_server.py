@@ -1241,6 +1241,24 @@ class BackupViewTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(data["tasks"]), 2)
         self.assertEqual(data["tasks"][0]["pct"], 42)
 
+    async def test_backup_does_not_use_shared_thread_pool(self):
+        """CD2 查询走专用线程池（2026-12-22：默认池被占满后 /api/backup 的
+        30s wait_for 每个都超时且线程仍卡着；隔离之后默认池挂了它也不受
+        影响，坏 CD2 只堵自己的池）。"""
+        from tg_userbot import cd2_api
+        with mock.patch.object(api_server.asyncio, "to_thread",
+                               side_effect=RuntimeError("默认线程池已死")), \
+             mock.patch.object(cd2_api, "upload_files_summary",
+                               return_value=(0, [])), \
+             mock.patch.object(cd2_api, "tasks_count", return_value=None):
+            client = make_client()
+            await client.start_server()
+            try:
+                data = await (await client.get("/api/backup")).json()
+            finally:
+                await client.close()
+        self.assertTrue(data.get("ok"), data)
+
     async def test_backup_cd2_down_returns_friendly_error(self):
         from tg_userbot import cd2_api
         with mock.patch.object(cd2_api, "upload_files_summary",

@@ -26,6 +26,7 @@
 """
 import asyncio
 import collections
+import concurrent.futures
 import os
 import re
 import shutil
@@ -68,6 +69,27 @@ _DL_SEM = None           # threading.Semaphore(5)：下载在 to_thread 里跑
 _DL_LOCK = None
 _DL_LAST_REQ = 0.0
 _DL_PAUSE_UNTIL = 0.0    # 撞限流后的全局冷却截止（所有下载一起停）
+
+# 专用线程池（2026-12-22 实发事故）：pawchive 下载/IO 此前走 asyncio.to_thread
+# 默认池（8 核 = 12 线程）——帖内 gather 一次把全部 pending 文件（数百个）
+# 提交 to_thread(_download_one)，线程里又要等 _DL_SEM(5)：12 线程全被占满
+# （5 下载 + 7 空等），全进程 asyncio.to_thread（B站单集、CD2 查询…）全卡死。
+# 下载池 = 5（= PAWCHIVE_DL_MAX_CONCURRENT，线程不会空等信号量）；
+# 其余 IO（HEAD 预检/缩略图/详情/解压/网络探测）走独立 4 线程小池。
+_PAW_DL_POOL = concurrent.futures.ThreadPoolExecutor(
+    max_workers=PAWCHIVE_DL_MAX_CONCURRENT, thread_name_prefix="paw-dl")
+_PAW_IO_POOL = concurrent.futures.ThreadPoolExecutor(
+    max_workers=4, thread_name_prefix="paw-io")
+
+
+async def _to_dl_pool(fn, *args):
+    return await asyncio.get_running_loop().run_in_executor(
+        _PAW_DL_POOL, fn, *args)
+
+
+async def _to_io_pool(fn, *args):
+    return await asyncio.get_running_loop().run_in_executor(
+        _PAW_IO_POOL, fn, *args)
 
 
 def _dl_state():
@@ -492,7 +514,7 @@ async def _extract_archive_serial(archive_path):
     import asyncio as _a
     async with _extract_guard():
         thread_task = asyncio.ensure_future(
-            asyncio.to_thread(_extract_archive_sync, archive_path))
+            _to_io_pool(_extract_archive_sync, archive_path))
         timeout_at = float(config.PAWCHIVE_EXTRACT_TIMEOUT_SECONDS)
         try:
             return await _a.wait_for(
@@ -794,7 +816,7 @@ async def _download_post_files(post, files):
             def progress(current, total):
                 update_download(did, current, total)
 
-            status, size, err = await asyncio.to_thread(
+            status, size, err = await _to_dl_pool(
                 _download_one, post, f, progress)
             if status == "done":
                 runtime_db.mark_pawchive_file_done(f["id"], size_bytes=size)
@@ -967,7 +989,7 @@ async def _refresh_stale_signed_urls(post, files):
     logger.info(f"🐾 {len(stale)} 个签名直链临期/过期，重拉单帖 API 换新签："
                 f"{post['creator_name']} #{post['id']}")
     try:
-        detail = await asyncio.to_thread(
+        detail = await _to_io_pool(
             pawchive.fetch_post_detail, post["service"], post["creator_id"],
             post["post_id"], (config.PAWCHIVE_COOKIE or "").strip() or None)
     except Exception as e:
@@ -1341,7 +1363,7 @@ async def thumbnail_recovery_loop():
                         f"🖼 原图已在本地，跳过缩略图：{f['filename']}")
                     continue
                 need_thumb.append(f)
-            data_map = await asyncio.to_thread(
+            data_map = await _to_io_pool(
                 _fetch_thumbnails, [(f, f["url"]) for f in need_thumb])
             for f in need_thumb:
                 data = data_map.get(f["id"])
@@ -1491,7 +1513,7 @@ async def process_post(post):
         targets = [(f, f["url"]) for f in files
                    if f["status"] == runtime_db.PAW_FILE_PENDING
                    and "/f/" not in f["url"]]
-        dead_ids, repaired = await asyncio.to_thread(_head_dead_ids, targets)
+        dead_ids, repaired = await _to_io_pool(_head_dead_ids, targets)
         for f in files:
             if f["status"] != runtime_db.PAW_FILE_PENDING:
                 continue
@@ -1508,7 +1530,7 @@ async def process_post(post):
                       if f["status"] == runtime_db.PAW_FILE_FAILED
                       and (f.get("error") or "").startswith(_MISSING_MARK)]
         if dead_files:
-            data_map = await asyncio.to_thread(
+            data_map = await _to_io_pool(
                 _fetch_thumbnails,
                 [(f, f["url"]) for f in dead_files])
             for f in dead_files:
@@ -1624,7 +1646,7 @@ async def worker_loop():
                 # 全灭，3 次无进展烧掉额度、文件与帖子被判 FAILED。放在
                 # **领取之前**：worker 是多帖并发，放在领到之后会在断网
                 # 期间不停「领取→放回→再领取」把任务堆起来。
-                if not await asyncio.to_thread(_net_ok_cached):
+                if not await _to_io_pool(_net_ok_cached):
                     if not _NET_STATE.get("notified"):
                         _NET_STATE["notified"] = True
                         logger.warning(

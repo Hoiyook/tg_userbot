@@ -603,6 +603,34 @@ class WorkerLoopAuthorCapTest(_WorkerDbTestCase):
         self.assertEqual(started, ["A"] * 8, "关闭上限 = 原行为：B 被 A 挤掉")
 
 
+class PawPoolIsolationTest(_WorkerDbTestCase):
+    """pawchive 下载/IO 不走 asyncio 默认线程池（2026-12-22 实发事故：8 贴
+    在途 × 帖内 gather 全部 pending 文件 → 每个 to_thread(_download_one) 在线程
+    里先等 Semaphore(5) → 默认池 12 线程被占满，全进程 asyncio.to_thread
+    （B站单集、CD2 查询、/api/cmd…）全体卡死 40 分钟）。"""
+
+    async def test_process_does_not_use_shared_to_thread_pool(self):
+        post, _ = self._seed_and_claim()
+        with mock.patch.object(worker.asyncio, "to_thread",
+                               side_effect=RuntimeError("默认线程池已死")), \
+             self._patch_downloader(("done", 3, None)):
+            ok = await worker.process_post(post)
+        self.assertTrue(ok)
+        rows = runtime_db.list_pawchive_files(post["id"])
+        self.assertTrue(rows)
+        self.assertTrue(all(r["status"] == runtime_db.PAW_FILE_DONE
+                            for r in rows))
+
+    async def test_dead_link_precheck_does_not_use_shared_to_thread_pool(self):
+        """死链预检（_head_dead_ids）同样走专用池。"""
+        post, _ = self._seed_and_claim()
+        with mock.patch.object(worker.asyncio, "to_thread",
+                               side_effect=RuntimeError("默认线程池已死")), \
+             self._patch_downloader(("done", 3, None)):
+            ok = await worker.process_post(post)
+        self.assertTrue(ok)
+
+
 class PauseResumeTest(_WorkerDbTestCase):
 
     async def test_pause_blocks_claim(self):

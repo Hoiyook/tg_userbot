@@ -334,6 +334,17 @@ class YtdlpCmdTest(unittest.TestCase):
         # 未配置 cookie → 不带 --cookies（游客直连）
         self.assertNotIn("--cookies", cmd)
 
+    def test_progress_output_enabled_for_progress_bar(self):
+        """进度条（2026-12-22）：--no-progress 让 yt-dlp 不输出 [download] xx%，
+        面板/status 的 pct 永远 0%——改为 --newline 逐行进度（--progress-delta 1
+        限速防日志刷屏），on_line 的百分比正则才能解析到。"""
+        with mock.patch.object(bili_dl, "build_cookie_file",
+                               return_value=(False, "未配置")):
+            cmd = bili_dl._ytdlp_cmd("https://www.bilibili.com/video/BV1x")
+        self.assertNotIn("--no-progress", cmd)
+        self.assertIn("--newline", cmd)
+        self.assertEqual(cmd[cmd.index("--progress-delta") + 1], "1")
+
     def test_cookies_included_when_configured(self):
         with mock.patch.object(bili_dl, "build_cookie_file",
                                return_value=(True, "3 条")):
@@ -1049,6 +1060,28 @@ class DualLaneTest(_DbTestCase):
         row = runtime_db.BILI_TASKS.get("https://b23.tv/xyz")
         self.assertIsNotNone(row)
         self.assertFalse(row.get("kind"))
+
+    def test_process_runs_download_in_dedicated_executor(self):
+        """下载线程不走 asyncio 默认线程池（2026-12-22 实发事故：默认线程池
+        被占满（12 个线程卡住）→ 单集车道 to_thread(run_bili) 排不上队，
+        任务卡死 40 分钟无 yt-dlp 进程）。独立线程池互不影响。"""
+        self._enqueue("BV1x", "video")
+        task = runtime_db.BILI_TASKS.claim_next()
+        self.assertEqual(task["url"], "BV1x")
+
+        async def fake_notify(text):
+            pass
+
+        with mock.patch.object(bili_dl.asyncio, "to_thread",
+                               side_effect=RuntimeError("默认线程池已死")), \
+             mock.patch.object(bili_dl, "run_bili",
+                               return_value=(True, "")) as run, \
+             mock.patch.object(bili_dl, "parse_input",
+                               return_value=("BV1x", "video", None)), \
+             mock.patch("tg_userbot.notify.notify_user", fake_notify):
+            asyncio.run(bili_dl._WORKER.process(task))
+        self.assertEqual(runtime_db.BILI_TASKS.get("BV1x")["status"], "DONE")
+        run.assert_called_once()
 
     def test_two_lanes_run_concurrently(self):
         """合集在跑不挡单集：bili_worker_loop 同时跑两条车道。"""

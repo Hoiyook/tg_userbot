@@ -20,6 +20,7 @@
 """
 import asyncio
 import collections
+import concurrent.futures
 import hmac
 import json
 import os
@@ -2388,11 +2389,19 @@ async def handle_chrome(request):
                   "progress": chrome_client.read_progress()})
 
 
+# CD2 查询专用线程池（2026-12-22）：默认 asyncio 线程池（8 核 = 12 线程）
+# 曾同时被其他阻塞任务占满 → 单集车道/其它 to_thread 调用全体排不上队。
+# CD2 gRPC 有挂死风险（FUSE/gRPC 卡死时线程不可杀），隔离到专属 2 线程池，
+# 即使 CD2 全挂也只会堵死自己的池。
+_CD2_QUERY_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+    max_workers=2, thread_name_prefix="cd2-query")
+
+
 async def handle_backup(request):
     """CD2 → 115 实时备份视图（/cd2tasks 同源 gRPC：在途任务 + 计数）。
 
     gRPC 阻塞调用下放线程并加 30s 硬顶——CD2 没跑/卡死时返回友好错误，
-    绝不挂死事件循环。"""
+    绝不挂死事件循环。线程池为专用池（_CD2_QUERY_EXECUTOR），不占默认池。"""
     if config.IS_ANDROID:
         return _json({
             "ok": False, "android": True,
@@ -2400,9 +2409,12 @@ async def handle_backup(request):
         })
     from . import cd2_api
 
+    loop = asyncio.get_running_loop()
     try:
         total, files = await asyncio.wait_for(
-            asyncio.to_thread(cd2_api.upload_files_summary, 10), timeout=30)
+            loop.run_in_executor(_CD2_QUERY_EXECUTOR,
+                                 cd2_api.upload_files_summary, 10),
+            timeout=30)
     except RuntimeError as e:
         return _json({"ok": False, "error": f"CD2 不可达：{e}"}, 503)
     except asyncio.TimeoutError:
@@ -2412,7 +2424,8 @@ async def handle_backup(request):
         return _json({"ok": False, "error": "查询失败（详见服务端日志）"}, 500)
     try:
         counts = await asyncio.wait_for(
-            asyncio.to_thread(cd2_api.tasks_count), timeout=30)
+            loop.run_in_executor(_CD2_QUERY_EXECUTOR, cd2_api.tasks_count),
+            timeout=30)
     except Exception:
         counts = None
     tasks = [{"name": f.get("name", ""), "pct": f.get("pct"),

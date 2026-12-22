@@ -40,6 +40,7 @@ Failed——UA/cookie/impersonate 都救不了，yt-dlp 必须显式 ``--proxy "
 无 cookie 时 yt-dlp 不带 --cookies（游客直连实测可下 480P）。
 """
 import asyncio
+import concurrent.futures
 import json
 import os
 import re
@@ -55,6 +56,11 @@ from .x_dl import _run_proc, terminate_children
 
 YTDLP = os.path.join(os.path.dirname(config.__file__),
                      "..", ".venv", "bin", "yt-dlp")
+# 下载专用线程池（2026-12-22）：此前 run_bili 走 asyncio.to_thread 默认池
+# （8 核 = 12 线程）——默认池被其他阻塞任务占满后下载排不上队、卡死无日志。
+# 每条车道一个 worker（2 条），固定 2 线程互不影响。
+_DL_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+    max_workers=2, thread_name_prefix="bili-dl")
 BILI_ROOT_NAME = "B站"                  # DOWNLOAD_DIR 下的子目录名
 ARCHIVE_FILE = "bili_archive.txt"       # 合集/系列增量去重（BV 全局唯一）
 # 番剧/普通视频 URL 直传 yt-dlp（BV 正则只做归一化，不拦 bangumi）
@@ -177,7 +183,8 @@ class _BiliWorker(SerialTaskWorker):
         playlist = kind in ("合集", "系列")
         try:
             self.inner_task = asyncio.ensure_future(
-                asyncio.to_thread(run_bili, url, playlist, self.running))
+                asyncio.get_running_loop().run_in_executor(
+                    _DL_EXECUTOR, run_bili, url, playlist, self.running))
             try:
                 ok, note = await self.inner_task
             except asyncio.CancelledError:
@@ -502,7 +509,11 @@ def _ytdlp_cmd(url, playlist=False):
            "--download-archive", _archive_path(),
            "-f", "bv*+ba/b",
            "--merge-output-format", "mp4",
-           "--no-progress",
+           # 进度输出（2026-12-22）：此前 --no-progress 让 yt-dlp 不输出
+           # [download] xx% → on_line 永远解析不到 pct、面板进度条恒 0%。
+           # --newline 逐行输出、--progress-delta 1 每秒最多一行（防刷屏）。
+           "--newline",
+           "--progress-delta", "1",
            "-o", out_tpl,
            ]
     if playlist:
