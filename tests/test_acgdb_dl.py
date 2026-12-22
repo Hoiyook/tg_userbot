@@ -456,6 +456,7 @@ class _RangeHandler(BaseHTTPRequestHandler):
     ranges = []
     stall_mode = {"on": False}
     drop_first = {"armed": False, "dropped": False, "ranges": []}
+    flaky = {"remaining": 0, "hits": 0}
 
     def log_message(self, *a):
         pass
@@ -479,6 +480,19 @@ class _RangeHandler(BaseHTTPRequestHandler):
             self.end_headers()
             return
         if self.path == "/data":
+            rng = self.headers.get("Range")
+            type(self).ranges.append(rng)
+            self._send_data(rng)
+            return
+        if self.path == "/flaky403":
+            st = type(self).flaky
+            st["hits"] += 1
+            if st["remaining"] > 0:
+                st["remaining"] -= 1
+                self.send_response(403)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.end_headers()
+                return
             rng = self.headers.get("Range")
             type(self).ranges.append(rng)
             self._send_data(rng)
@@ -552,6 +566,7 @@ class DownloadTest(unittest.TestCase):
         _RangeHandler.ranges = []
         _RangeHandler.drop_first = {"armed": False, "dropped": False,
                                     "ranges": []}
+        _RangeHandler.flaky = {"remaining": 0, "hits": 0}
 
     def test_download_once_full_then_resume(self):
         part = os.path.join(self.dir, "a.part")
@@ -574,8 +589,11 @@ class DownloadTest(unittest.TestCase):
         part = os.path.join(self.dir, "b.part")
         with self.assertRaises(acgdb_dl.SignExpiredError):
             acgdb_dl._download_once(self.base + "/sign-expired", part)
-        with self.assertRaises(acgdb_dl.SignExpiredError):
+        # 403 是 CDN 节点偶发空 body 拒绝（690666.xyz），不是签名失效
+        # （Invalid sign 是 200 text/html）——不能当 SignExpired 触发重取签名
+        with self.assertRaises(acgdb_dl.DownloadRejectedError) as cm403:
             acgdb_dl._download_once(self.base + "/forbidden", part)
+        self.assertNotIsInstance(cm403.exception, acgdb_dl.SignExpiredError)
         with self.assertRaises(RuntimeError) as cm:
             acgdb_dl._download_once(self.base + "/notfound", part)
         self.assertNotIsInstance(cm.exception, acgdb_dl.SignExpiredError)
@@ -680,6 +698,26 @@ class DownloadTest(unittest.TestCase):
                     "/root/a.mp4", dest, 2048, {},
                     on_position=lambda p: None)
         self.assertLessEqual(get.call_count, 2)
+
+    def test_download_file_blocking_403_retries_same_url_then_succeeds(self):
+        """2026-12-22 实测：最终 CDN 节点 690666.xyz 约 1/5 概率返回
+        HTTP 403 空 body（server: cloudflare，非签名失效）。应保留同一
+        签名直链按瞬时错误自动重试，不该重取签名或刷新清关 cookie。"""
+        dest = os.path.join(self.dir, "flaky", "a.mp4")
+        _RangeHandler.flaky = {"remaining": 2, "hits": 0}
+        with mock.patch.object(
+                acgdb_dl, "get_raw_url_blocking",
+                return_value=(self.base + "/flaky403", {})) as get, \
+             mock.patch.object(acgdb_dl, "_FILE_RETRY_SLEEP", 0), \
+             mock.patch.object(acgdb_dl, "_SIGN_RETRY_SLEEP", 0):
+            size = acgdb_dl.download_file_blocking(
+                "/root/a.mp4", dest, len(_RangeHandler.DATA), {},
+                on_position=lambda p: None)
+        self.assertEqual(size, len(_RangeHandler.DATA))
+        with open(dest, "rb") as f:
+            self.assertEqual(f.read(), _RangeHandler.DATA)
+        self.assertEqual(get.call_count, 1, "403 不应触发重取签名")
+        self.assertEqual(_RangeHandler.flaky["hits"], 3)
 
     def test_download_file_blocking_hash_mismatch_removes_part(self):
         dest = os.path.join(self.dir, "m", "a.mp4")
@@ -837,6 +875,26 @@ class CfRefreshCdpTest(unittest.TestCase):
         x, y = _FakeCDP.clicked_at
         self.assertAlmostEqual(x, 172.0, delta=2)
         self.assertAlmostEqual(y, 312.5, delta=2)
+
+    def test_brings_tab_to_front_before_click(self):
+        """2026-12-22 实发：Target.createTarget 开的是后台 tab，不激活/提到
+        前台时 Input.dispatchMouseEvent 点不动 Turnstile 复选框（页面一直
+        停在安全验证 → 刷新 cookie 超时报「Turnstile 未自动通过」）。
+        必须先 Target.activateTarget + Page.bringToFront 再导航/点击。"""
+        async def run():
+            with mock.patch.object(acgdb_dl, "wait_for_cdp",
+                                   new=mock.AsyncMock(return_value="ws://x")), \
+                 mock.patch.object(acgdb_dl, "ChromeCDPClient", _FakeCDP):
+                return await acgdb_dl.refresh_cf_cookie_async(timeout=5)
+        tok = asyncio.run(run())
+        self.assertEqual(tok, "CFTOKEN")
+        methods = [m for m, _, _ in _FakeCDP.instances[0].commands]
+        self.assertIn("Target.activateTarget", methods)
+        self.assertIn("Page.bringToFront", methods)
+        self.assertLess(methods.index("Target.activateTarget"),
+                        methods.index("Page.navigate"))
+        self.assertLess(methods.index("Page.bringToFront"),
+                        methods.index("Input.dispatchMouseEvent"))
 
     def test_chrome_agent_not_running_raises(self):
         async def run():

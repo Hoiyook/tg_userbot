@@ -45,7 +45,14 @@ class CfBlockedError(RuntimeError):
 
 
 class SignExpiredError(RuntimeError):
-    """proxy.acgdb.de 签名失效（过期/IP 不匹配/被拒）。"""
+    """proxy.acgdb.de 签名失效（过期/IP 不匹配；实测是 HTTP 200 Invalid sign 文本）。"""
+
+
+class DownloadRejectedError(RuntimeError):
+    """下载节点偶发 HTTP 403 空 body（最终 CDN 690666.xyz，约 1/5 概率）。
+
+    与签名失效不同（签名失效是 200 text/html Invalid sign）；同一签名
+    直链重试即可，属瞬时错误，不需要重取签名或刷新清关 cookie。"""
 
 
 class ApiError(RuntimeError):
@@ -418,8 +425,14 @@ def _download_once(url, part, proxy=None, on_position=None, timeout=None):
     with httpx.Client(**kw) as cli:
         with cli.stream("GET", url, headers=headers) as resp:
             status = resp.status_code
-            if status in (401, 403):
+            if status == 401:
                 raise SignExpiredError(f"下载被拒（HTTP {status}）")
+            if status == 403:
+                # 2026-12-22 实测：最终 CDN 690666.xyz 间歇返回 403 空 body
+                # （server: cloudflare、无 content-type）——不是签名失效，
+                # 当瞬时错误重试同一签名直链即可。
+                raise DownloadRejectedError(
+                    "下载节点拒绝（HTTP 403，CDN 偶发空 body）")
             if status == 404:
                 raise RuntimeError("文件不存在（HTTP 404）")
             if status not in (200, 206):
@@ -501,7 +514,8 @@ def download_file_blocking(file_path, dest, expected_size, hash_info=None,
                 raise RuntimeError(
                     f"下载链接失效（重取签名仍失败）：{e}")
             time.sleep(_SIGN_RETRY_SLEEP)
-        except (httpx.HTTPError, TimeoutError, ConnectionError) as e:
+        except (httpx.HTTPError, TimeoutError, ConnectionError,
+                DownloadRejectedError) as e:
             # 2026-12-22 实发：代理/远端下 300MB 文件时中途掐断连接
             # （RemoteProtocolError: peer closed connection...）。此前
             # 直接抛给任务层，5 次后整目录 FAILED；现在单文件内自动从
@@ -699,8 +713,22 @@ async def refresh_cf_cookie_async(timeout=None, target_path="/"):
         sid = (attach or {}).get("sessionId")
         if not sid:
             raise RuntimeError("CDP 附加标签页失败（无 sessionId）")
+        # 2026-12-22 实发：Target.createTarget 默认开的是后台 tab——
+        # 不激活/提到前台时 Input.dispatchMouseEvent 点不动 Turnstile 复选框
+        # （页面一直停在安全验证，刷新 cookie 超时失败）。必须先把目标
+        # 激活并把页面提到前台。
+        try:
+            await client.command("Target.activateTarget",
+                                 {"targetId": target_id}, timeout=10)
+        except Exception:
+            pass
         await client.command("Page.enable", {}, session_id=sid)
         await client.command("Runtime.enable", {}, session_id=sid)
+        try:
+            await client.command("Page.bringToFront", {}, timeout=10,
+                                 session_id=sid)
+        except Exception:
+            pass
         url = config.ACGDB_BASE + (target_path or "/")
         await client.command("Page.navigate", {"url": url}, session_id=sid)
         loop = asyncio.get_running_loop()
