@@ -238,6 +238,14 @@ class CfCookieTest(unittest.TestCase):
         self.assertEqual(data["saved_at"], 1234)
         self.assertEqual(os.stat(self.path).st_mode & 0o777, 0o600)
 
+    def test_save_and_load_ua(self):
+        acgdb_dl.save_cf_cookie("CFTOKEN123", saved_at=1234,
+                                ua="UA-Chrome-159")
+        self.assertEqual(acgdb_dl.load_cf_cookie(), "CFTOKEN123")
+        self.assertEqual(acgdb_dl.load_cf_ua(), "UA-Chrome-159")
+        acgdb_dl.save_cf_cookie("CFTOKEN123", saved_at=1234)
+        self.assertIsNone(acgdb_dl.load_cf_ua())
+
     def test_load_missing_or_corrupt_returns_none(self):
         self.assertIsNone(acgdb_dl.load_cf_cookie())
         with open(self.path, "w", encoding="utf-8") as f:
@@ -353,6 +361,23 @@ class ApiPostTest(unittest.TestCase):
         h["Referer"].encode("ascii")
         self.assertIn("a%20b", h["Referer"])
         self.assertTrue(h["Referer"].startswith("https://acgdb.de/"))
+
+    def test_uses_saved_browser_ua_from_session_file(self):
+        """cf_clearance 绑定浏览器 UA：API 请求必须用取 cookie 时的
+        Chrome UA（配置默认值会随 Chrome 更新过期）。"""
+        self_dir = tempfile.mkdtemp(prefix="acgdb_ua_", dir=_TMP)
+        self.addCleanup(shutil.rmtree, self_dir, ignore_errors=True)
+        sp = os.path.join(self_dir, "session.json")
+        with mock.patch.object(config, "ACGDB_SESSION_FILE", sp):
+            acgdb_dl.save_cf_cookie("C", ua="Mozilla/5.0 Chrome/159.0.0.0")
+            fake = _FakeHttpxClient([_FakeResp(json_data={
+                "code": 200, "message": "success", "data": {}})])
+            with mock.patch.object(acgdb_dl.httpx, "Client", fake.factory):
+                acgdb_dl.api_post_blocking("/api/fs/list", {}, cookie="C")
+        self.assertEqual(fake.init_kwargs["headers"]["User-Agent"],
+                         "Mozilla/5.0 Chrome/159.0.0.0")
+        self.assertEqual(fake.init_kwargs["headers"]["Cookie"],
+                         "cf_clearance=C")
 
     def test_403_html_raises_cf_blocked(self):
         fake = _FakeHttpxClient([_FakeResp(
@@ -755,6 +780,9 @@ class _FakeCDP:
     closed_tab = None
     instances = []
     js_point_null = False
+    UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+          "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 "
+          "Safari/537.36")
 
     def __init__(self, ws_url):
         self.ws_url = ws_url
@@ -789,6 +817,8 @@ class _FakeCDP:
                            "b": "正在进行安全验证 请验证您是真人"}
                 return {"result": {"value": json.dumps(val,
                                                        ensure_ascii=False)}}
+            if "navigator.userAgent" in expr:
+                return {"result": {"value": _FakeCDP.UA}}
             if "turnstile" in expr.lower() or "checkbox" in expr.lower():
                 if _FakeCDP.js_point_null:
                     return {"result": {"value": "null"}}
@@ -844,15 +874,22 @@ class CfRefreshCdpTest(unittest.TestCase):
         _FakeCDP.instances = []
         _FakeCDP.js_point_null = False
 
-    def test_solves_turnstile_click_and_saves_cookie(self):
+    def _run_refresh(self):
         async def run():
-            with mock.patch.object(acgdb_dl, "wait_for_cdp",
+            with mock.patch.object(
+                    acgdb_dl, "_launch_temp_cf_chrome",
+                    return_value=(None, 9229, None)), \
+                 mock.patch.object(acgdb_dl, "wait_for_cdp",
                                    new=mock.AsyncMock(return_value="ws://x")), \
                  mock.patch.object(acgdb_dl, "ChromeCDPClient", _FakeCDP):
                 return await acgdb_dl.refresh_cf_cookie_async(timeout=5)
-        tok = asyncio.run(run())
+        return asyncio.run(run())
+
+    def test_solves_turnstile_click_and_saves_cookie(self):
+        tok = self._run_refresh()
         self.assertEqual(tok, "CFTOKEN")
         self.assertEqual(acgdb_dl.load_cf_cookie(), "CFTOKEN")
+        self.assertEqual(acgdb_dl.load_cf_ua(), _FakeCDP.UA)
         self.assertTrue(_FakeCDP.clicked, "必须真实点了 Turnstile 复选框")
         self.assertIn("mousePressed", _FakeCDP.clicked_events)
         self.assertIn("mouseReleased", _FakeCDP.clicked_events)
@@ -864,12 +901,7 @@ class CfRefreshCdpTest(unittest.TestCase):
         必须走 CDP DOM pierce + getBoxModel 定位 iframe 再点。"""
         _FakeCDP.js_point_null = True
 
-        async def run():
-            with mock.patch.object(acgdb_dl, "wait_for_cdp",
-                                   new=mock.AsyncMock(return_value="ws://x")), \
-                 mock.patch.object(acgdb_dl, "ChromeCDPClient", _FakeCDP):
-                return await acgdb_dl.refresh_cf_cookie_async(timeout=5)
-        tok = asyncio.run(run())
+        tok = self._run_refresh()
         self.assertEqual(tok, "CFTOKEN")
         self.assertTrue(_FakeCDP.clicked)
         x, y = _FakeCDP.clicked_at
@@ -881,12 +913,7 @@ class CfRefreshCdpTest(unittest.TestCase):
         前台时 Input.dispatchMouseEvent 点不动 Turnstile 复选框（页面一直
         停在安全验证 → 刷新 cookie 超时报「Turnstile 未自动通过」）。
         必须先 Target.activateTarget + Page.bringToFront 再导航/点击。"""
-        async def run():
-            with mock.patch.object(acgdb_dl, "wait_for_cdp",
-                                   new=mock.AsyncMock(return_value="ws://x")), \
-                 mock.patch.object(acgdb_dl, "ChromeCDPClient", _FakeCDP):
-                return await acgdb_dl.refresh_cf_cookie_async(timeout=5)
-        tok = asyncio.run(run())
+        tok = self._run_refresh()
         self.assertEqual(tok, "CFTOKEN")
         methods = [m for m, _, _ in _FakeCDP.instances[0].commands]
         self.assertIn("Target.activateTarget", methods)
@@ -896,14 +923,17 @@ class CfRefreshCdpTest(unittest.TestCase):
         self.assertLess(methods.index("Page.bringToFront"),
                         methods.index("Input.dispatchMouseEvent"))
 
-    def test_chrome_agent_not_running_raises(self):
+    def test_temp_chrome_not_ready_raises(self):
         async def run():
-            with mock.patch.object(acgdb_dl, "wait_for_cdp",
+            with mock.patch.object(
+                    acgdb_dl, "_launch_temp_cf_chrome",
+                    return_value=(None, 9229, None)), \
+                 mock.patch.object(acgdb_dl, "wait_for_cdp",
                                    new=mock.AsyncMock(return_value=None)):
                 await acgdb_dl.refresh_cf_cookie_async(timeout=5)
         with self.assertRaises(RuntimeError) as cm:
             asyncio.run(run())
-        self.assertIn("Chrome Agent", str(cm.exception))
+        self.assertIn("Chrome", str(cm.exception))
 
 
 

@@ -23,6 +23,9 @@ import hashlib
 import json
 import os
 import re
+import shutil
+import subprocess
+import tempfile
 import time
 import urllib.parse
 
@@ -30,7 +33,7 @@ import httpx
 
 from . import config
 from . import runtime_db
-from .chrome_agent import ChromeCDPClient, wait_for_cdp
+from .chrome_agent import ChromeCDPClient, find_chrome_binary, wait_for_cdp
 from .log import logger
 from .naming import format_size, sanitize_filename
 
@@ -158,21 +161,39 @@ def rel_parts_for(rel_path):
 # ============================================================
 # Cloudflare cookie（cf_clearance）存取与判定
 # ============================================================
-def load_cf_cookie():
-    """读缓存的 cf_clearance；缺失/损坏返回 None。"""
+def _load_session():
     try:
         with open(config.ACGDB_SESSION_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
     except (OSError, ValueError, TypeError):
         return None
-    if not isinstance(data, dict):
+    return data if isinstance(data, dict) else None
+
+
+def load_cf_cookie():
+    """读缓存的 cf_clearance；缺失/损坏返回 None。"""
+    data = _load_session()
+    if not data:
         return None
     cookie = str(data.get("cookie") or "").strip()
     return cookie or None
 
 
-def save_cf_cookie(cookie, saved_at=None):
-    """原子落盘 cf_clearance（0600；只给本进程读）。"""
+def load_cf_ua():
+    """读取 cookie 时的浏览器 UA（cf_clearance 与 UA 绑定）；无返回 None。"""
+    data = _load_session()
+    if not data:
+        return None
+    ua = str(data.get("ua") or "").strip()
+    return ua or None
+
+
+def _user_agent():
+    return load_cf_ua() or config.ACGDB_USER_AGENT
+
+
+def save_cf_cookie(cookie, saved_at=None, ua=None):
+    """原子落盘 cf_clearance + 取 cookie 时的浏览器 UA（0600）。"""
     cookie = str(cookie or "").strip()
     if not cookie:
         raise ValueError("cookie 不能为空")
@@ -181,10 +202,12 @@ def save_cf_cookie(cookie, saved_at=None):
     if d:
         os.makedirs(d, exist_ok=True)
     tmp = f"{path}.{os.getpid()}.tmp"
+    payload = {"cookie": cookie, "saved_at": int(saved_at or time.time())}
+    if ua:
+        payload["ua"] = str(ua).strip()
     try:
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"cookie": cookie,
-                       "saved_at": int(saved_at or time.time())}, f)
+            json.dump(payload, f)
         os.chmod(tmp, 0o600)
         os.replace(tmp, path)
     except Exception:
@@ -237,7 +260,7 @@ def _api_headers(referer_path, cookie):
     # 直接 UnicodeEncodeError）。percent-encode 后再进 Referer。
     path = urllib.parse.quote(path, safe="/")
     h = {
-        "User-Agent": config.ACGDB_USER_AGENT,
+        "User-Agent": _user_agent(),
         "Accept": "application/json, text/plain, */*",
         "Origin": config.ACGDB_BASE,
         "Referer": config.ACGDB_BASE + path,
@@ -406,7 +429,7 @@ def verify_hash_or_raise(path, hash_info):
 
 def _download_once(url, part, proxy=None, on_position=None, timeout=None):
     """单次 GET 下载到 part（Range 续传；异常上抛给调用方重试）。"""
-    headers = {"User-Agent": config.ACGDB_USER_AGENT}
+    headers = {"User-Agent": _user_agent()}
     offset = os.path.getsize(part) if os.path.isfile(part) else 0
     if offset:
         headers["Range"] = f"bytes={offset}-"
@@ -689,6 +712,62 @@ async def _click_point(client, sid, pt):
                           "clickCount": 1}, timeout=10, session_id=sid)
 
 
+def _free_cf_port():
+    import socket
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _cf_chrome_proxy():
+    proxy = (getattr(config, "CHROME_PROXY_SERVER", None)
+             or getattr(config, "ACGDB_PROXY", "") or "").strip()
+    if proxy.startswith("http://") and "12334" in proxy:
+        # Hiddify 12334 是 mixed 端口，Chrome 下 socks5 更稳
+        proxy = "socks5://" + proxy[len("http://"):]
+    return proxy or None
+
+
+def _launch_temp_cf_chrome():
+    """起一个全新的临时有头 Chrome（独立临时 profile）过 Turnstile。
+
+    2026-12-22 实发：Chrome Agent 长驻 Chrome（升级后仍跑旧版 158 / 长驻
+    profile）在 Cloudflare 交互验证里点了复选框也一直不通过；全新进程 +
+    全新 profile（当前 159）能稳定通过。每次刷新起临时实例、用完即关。"""
+    binary = find_chrome_binary()
+    if not binary:
+        raise RuntimeError("找不到 Chrome 可执行文件（过 Cloudflare 验证需要）")
+    port = _free_cf_port()
+    profile_dir = tempfile.mkdtemp(prefix="acgdb_cf_chrome_")
+    cmd = [binary, f"--user-data-dir={profile_dir}",
+           f"--remote-debugging-port={port}",
+           "--remote-debugging-address=127.0.0.1"]
+    proxy = _cf_chrome_proxy()
+    if proxy:
+        cmd.append(f"--proxy-server={proxy}")
+    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            start_new_session=True)
+    return proc, port, profile_dir
+
+
+def _cleanup_temp_cf_chrome(proc, profile_dir):
+    try:
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    if profile_dir:
+        shutil.rmtree(profile_dir, ignore_errors=True)
+
+
 async def refresh_cf_cookie_async(timeout=None, target_path="/"):
     """用 Chrome Agent CDP 过 Cloudflare Turnstile，取 cf_clearance 并落盘。
 
@@ -697,15 +776,16 @@ async def refresh_cf_cookie_async(timeout=None, target_path="/"):
     未运行 / Turnstile 未通过 / 取不到 cookie）。"""
     budget = float(timeout if timeout is not None
                    else getattr(config, "ACGDB_CF_TIMEOUT_SECONDS", 45.0))
-    ws_url = await wait_for_cdp(config.CHROME_CDP_HOST,
-                                config.CHROME_CDP_PORT, 2.0)
-    if not ws_url:
-        raise RuntimeError(
-            "Chrome Agent 未运行（CDP 127.0.0.1:9222 不可用）")
-    client = ChromeCDPClient(ws_url)
-    await client.connect()
+    proc, port, profile_dir = _launch_temp_cf_chrome()
+    client = None
     target_id = None
     try:
+        ws_url = await wait_for_cdp("127.0.0.1", port, 20.0)
+        if not ws_url:
+            raise RuntimeError(
+                "临时 Chrome 启动失败（CDP 端口未就绪）")
+        client = ChromeCDPClient(ws_url)
+        await client.connect()
         target_id = await client.open_tab("about:blank")
         attach = await client.command(
             "Target.attachToTarget",
@@ -780,18 +860,35 @@ async def refresh_cf_cookie_async(timeout=None, target_path="/"):
         cookie = extract_cf_cookie((ck or {}).get("cookies"))
         if not cookie:
             raise RuntimeError("验证已过但未取到 cf_clearance cookie")
-        save_cf_cookie(cookie)
+        ua = ""
+        try:
+            r = await client.command(
+                "Runtime.evaluate",
+                {"expression": "navigator.userAgent",
+                 "returnByValue": True},
+                timeout=10, session_id=sid)
+            ua = str((r or {}).get("result", {}).get("value")
+                     or "").strip()
+        except Exception:
+            ua = ""
+        save_cf_cookie(cookie, ua=ua or None)
         return cookie
     finally:
-        if target_id:
+        if client is not None:
+            if target_id:
+                try:
+                    await client.close_tab(target_id)
+                except Exception:
+                    pass
             try:
-                await client.close_tab(target_id)
+                await client.command("Browser.close", timeout=5)
             except Exception:
                 pass
-        try:
-            await client.close()
-        except Exception:
-            pass
+            try:
+                await client.close()
+            except Exception:
+                pass
+        _cleanup_temp_cf_chrome(proc, profile_dir)
 
 
 # ============================================================
