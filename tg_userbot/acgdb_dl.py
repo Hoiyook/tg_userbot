@@ -280,7 +280,7 @@ def _api_headers(referer_path, cookie):
     return h
 
 
-_API_RETRY_SLEEP = 1.0
+_API_RETRY_SLEEP = 2.0
 
 
 def api_post_blocking(endpoint, payload, referer_path="/", cookie=None,
@@ -310,7 +310,7 @@ def api_post_blocking(endpoint, payload, referer_path="/", cookie=None,
                 r = cli.post(url, json=payload)
         except (httpx.HTTPError, TimeoutError, ConnectionError) as e:
             if attempt < attempts - 1:
-                delay = _API_RETRY_SLEEP * (2 ** attempt)
+                delay = min(_API_RETRY_SLEEP * (2 ** attempt), 60.0)
                 logger.warning(
                     f"🗂 API 请求失败（{type(e).__name__}: "
                     f"{str(e)[:80]}），{delay:.1f}s 后重试"
@@ -324,7 +324,7 @@ def api_post_blocking(endpoint, payload, referer_path="/", cookie=None,
             raise CfBlockedError(f"Cloudflare 拦截（HTTP {r.status_code}）")
         if (r.status_code in (429, 500, 502, 503, 504)
                 and attempt < attempts - 1):
-            delay = _API_RETRY_SLEEP * (2 ** attempt)
+            delay = min(_API_RETRY_SLEEP * (2 ** attempt), 60.0)
             if r.status_code == 429:
                 try:
                     delay = max(0.0, min(float(
@@ -631,10 +631,13 @@ def download_file_blocking(file_path, dest, expected_size, hash_info=None,
                 raise RuntimeError(
                     f"下载反复中断（连续 {zero_progress_fails} 次无进展）："
                     f"{type(e).__name__}: {e}")
+            delay = min(_FILE_RETRY_SLEEP
+                        * (2 ** max(0, zero_progress_fails - 1)), 60.0)
             logger.warning(
                 f"🗂 下载中断（{type(e).__name__}: {str(e)[:80]}），"
-                f"{now_size}/{expected_size} 字节，自动断点续传重试…")
-            time.sleep(_FILE_RETRY_SLEEP)
+                f"{now_size}/{expected_size} 字节，{delay:.1f}s 后自动"
+                "断点续传重试…")
+            time.sleep(delay)
             continue
     size = os.path.getsize(part) if os.path.isfile(part) else -1
     if expected_size and size != int(expected_size):
@@ -1213,6 +1216,23 @@ def run_acgdb(path, running=None):
             "size": total, "dest_dir": dest_dir, "label": label_for(path)}
 
 
+_TRANSIENT_TASK_MARKS = (
+    "ConnectError", "RemoteProtocolError", "ReadError", "ReadTimeout",
+    "WriteTimeout", "Timeout", "TimeoutException", "SSL",
+    "UNEXPECTED_EOF", "Server disconnected", "peer closed connection",
+    "Broken pipe", "Connection reset", "ConnectionError",
+    "下载反复中断", "下载被限流", "下载被拒", "HTTP 429",
+    "HTTP 500", "HTTP 502", "HTTP 503", "HTTP 504",
+    "API 请求失败", "Cloudflare",
+)
+
+
+def is_transient_task_error(err):
+    """任务级异常是否为瞬时网络/风控故障（不转 FAILED，长退避继续重试）。"""
+    s = str(err or "")
+    return any(m in s for m in _TRANSIENT_TASK_MARKS)
+
+
 # ============================================================
 # Worker（SerialTaskWorker）
 # ============================================================
@@ -1310,15 +1330,19 @@ class _AcgdbWorker(SerialTaskWorker):
             raise
         except Exception as e:
             err = f"{type(e).__name__}: {e}"
+            transient = is_transient_task_error(err)
+            max_att = (999 if transient
+                       else int(getattr(config, "ACGDB_MAX_ATTEMPTS", 5)))
             outcome = runtime_db.ACGDB_TASKS.fail(
-                path, err,
-                max_attempts=int(getattr(config, "ACGDB_MAX_ATTEMPTS", 5)))
+                path, err, max_attempts=max_att)
             logger.warning(
                 f"🗂 [acgdb] 失败：{err}"
-                + ("（已达上限，/acg retry 可重投）"
-                   if outcome == runtime_db.ACGDB_TASKS.FAILED
-                   else "，退避重试"))
-            if outcome == runtime_db.ACGDB_TASKS.FAILED:
+                + ("（瞬时故障，退避后继续自动重试）" if transient else
+                   ("（已达上限，/acg retry 可重投）"
+                    if outcome == runtime_db.ACGDB_TASKS.FAILED
+                    else "，退避重试")))
+            if (not transient
+                    and outcome == runtime_db.ACGDB_TASKS.FAILED):
                 try:
                     await notify.notify_user(
                         f"🗂 acgdb 下载失败（已达重试上限）\n\n{label}\n"

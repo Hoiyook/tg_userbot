@@ -1396,6 +1396,43 @@ class AcgdbWorkerTest(_AcgdbDbTestCase):
         self.assertIn("/acg retry", notify.call_args.args[0])
         self.assertEqual(w.running, {})
 
+    def test_is_transient_task_error(self):
+        for msg in (
+                "RuntimeError: 下载反复中断（连续 6 次无进展）：ConnectError: "
+                "[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred",
+                "RuntimeError: API 请求失败：ConnectError: [Errno 54] "
+                "Connection reset by peer",
+                "RuntimeError: 下载被限流（HTTP 429，连续 6 次）",
+                "RuntimeError: Cloudflare 验证未通过（Turnstile 未自动通过）",
+                "RuntimeError: 下载 HTTP 503"):
+            self.assertTrue(acgdb_dl.is_transient_task_error(msg), msg)
+        for msg in ("RuntimeError: boom", "HashMismatchError: md5 校验失败",
+                    "RuntimeError: 大小不符：1 ≠ 2",
+                    "RuntimeError: 文件不存在（HTTP 404）"):
+            self.assertFalse(acgdb_dl.is_transient_task_error(msg), msg)
+
+    def test_process_transient_error_retries_without_failing(self):
+        """瞬时网络故障（SSL EOF/ConnectError 等）即使任务级 attempts
+        到达普通上限也不转 FAILED（长退避继续重试，避免整目录被一次
+        网络抖动打停）。"""
+        runtime_db.ACGDB_TASKS.enqueue(ROOT, label="L")
+        task = runtime_db.ACGDB_TASKS.claim_next()
+        w = acgdb_dl._AcgdbWorker()
+        notify = mock.AsyncMock()
+        err = RuntimeError(
+            "API 请求失败：ConnectError: [SSL: UNEXPECTED_EOF_WHILE_READING] "
+            "EOF occurred in violation of protocol (_ssl.c:1010)")
+        with mock.patch.object(acgdb_dl, "run_acgdb", side_effect=err), \
+             mock.patch.object(config, "ACGDB_MAX_ATTEMPTS", 1), \
+             mock.patch("tg_userbot.notify.notify_user", notify):
+            asyncio.run(w.process(task))
+        row = runtime_db.ACGDB_TASKS.get(ROOT)
+        self.assertEqual(row["status"], "PENDING")
+        self.assertEqual(row["attempts"], 1)
+        self.assertIsNotNone(row["next_retry_at"])
+        self.assertIn("ConnectError", row["error"])
+        notify.assert_not_awaited()
+
     def test_process_failure_retry_no_final_notify(self):
         runtime_db.ACGDB_TASKS.enqueue(ROOT, label="L")
         task = runtime_db.ACGDB_TASKS.claim_next()
