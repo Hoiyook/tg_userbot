@@ -12,6 +12,7 @@ CDP 清关编排、OpenList API（分页列目录/递归展开/错误面）、Ra
 import asyncio
 import atexit
 import hashlib
+import httpx
 import json
 import os
 import shutil
@@ -318,7 +319,10 @@ class _FakeHttpxClient:
 
     def post(self, url, json=None, **kw):
         self.calls.append((url, json, kw))
-        return self.responses.pop(0)
+        r = self.responses.pop(0)
+        if isinstance(r, BaseException):
+            raise r
+        return r
 
 
 class ApiPostTest(unittest.TestCase):
@@ -380,6 +384,44 @@ class ApiPostTest(unittest.TestCase):
                          "Mozilla/5.0 Chrome/159.0.0.0")
         self.assertEqual(fake.init_kwargs["headers"]["Cookie"],
                          "cf_clearance=C")
+
+    def test_transient_disconnect_retries_and_succeeds(self):
+        """2026-12-23 实发：fs/get 偶发 RemoteProtocolError: Server
+        disconnected without sending a response.；单次网络抖动不应让整个
+        目录任务失败，api_post 内部应退避重试。"""
+        fake = _FakeHttpxClient([
+            httpx.RemoteProtocolError(
+                "Server disconnected without sending a response."),
+            _FakeResp(json_data={"code": 200, "message": "success",
+                                 "data": {"raw_url": "https://x"}})])
+        with mock.patch.object(acgdb_dl.httpx, "Client", fake.factory), \
+             mock.patch.object(acgdb_dl, "_API_RETRY_SLEEP", 0):
+            data = acgdb_dl.api_post_blocking("/api/fs/get", {}, cookie="C")
+        self.assertEqual(data, {"raw_url": "https://x"})
+        self.assertEqual(len(fake.calls), 2)
+
+    def test_transient_disconnect_exhausted_raises_runtime(self):
+        fake = _FakeHttpxClient([
+            httpx.RemoteProtocolError("Server disconnected"),
+            httpx.RemoteProtocolError("Server disconnected")])
+        with mock.patch.object(acgdb_dl.httpx, "Client", fake.factory), \
+             mock.patch.object(acgdb_dl, "_API_RETRY_SLEEP", 0), \
+             mock.patch.object(config, "ACGDB_API_RETRY", 2):
+            with self.assertRaises(RuntimeError) as cm:
+                acgdb_dl.api_post_blocking("/api/fs/get", {}, cookie="C")
+        self.assertIn("API 请求失败", str(cm.exception))
+        self.assertIn("RemoteProtocolError", str(cm.exception))
+        self.assertEqual(len(fake.calls), 2)
+
+    def test_403_html_is_not_retried(self):
+        fake = _FakeHttpxClient([_FakeResp(
+            status_code=403, text="<title>Just a moment...</title>",
+            headers={"content-type": "text/html"})])
+        with mock.patch.object(acgdb_dl.httpx, "Client", fake.factory), \
+             mock.patch.object(acgdb_dl, "_API_RETRY_SLEEP", 0):
+            with self.assertRaises(acgdb_dl.CfBlockedError):
+                acgdb_dl.api_post_blocking("/api/fs/list", {}, cookie="C")
+        self.assertEqual(len(fake.calls), 1)
 
     def test_403_html_raises_cf_blocked(self):
         fake = _FakeHttpxClient([_FakeResp(

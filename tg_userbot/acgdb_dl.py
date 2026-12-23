@@ -280,42 +280,78 @@ def _api_headers(referer_path, cookie):
     return h
 
 
+_API_RETRY_SLEEP = 1.0
+
+
 def api_post_blocking(endpoint, payload, referer_path="/", cookie=None,
                       timeout=None):
-    """POST 站点 API → data 字典；Cloudflare 拦截抛 CfBlockedError。"""
+    """POST 站点 API → data 字典；Cloudflare 拦截抛 CfBlockedError。
+
+    瞬时网络错误（RemoteProtocolError / 连接断开 / 超时）和 429/5xx
+    自动退避重试（2026-12-23 实发：fs/get 一次 Server disconnected 让整个
+    目录任务失败）；403/HTML 挑战不重试，直接抛 CfBlockedError 交给
+    worker 刷新清关 cookie。"""
     if cookie is None:
         cookie = load_cf_cookie()
-    kw = {
-        "trust_env": False,
-        "timeout": float(timeout or config.ACGDB_FETCH_TIMEOUT_SECONDS),
-        "follow_redirects": True,
-        "headers": _api_headers(referer_path, cookie),
-    }
-    proxy = _proxy()
-    if proxy:
-        kw["proxy"] = proxy
+    attempts = max(1, int(getattr(config, "ACGDB_API_RETRY", 4)))
     url = config.ACGDB_BASE + endpoint
-    try:
-        with httpx.Client(**kw) as cli:
-            r = cli.post(url, json=payload)
-    except httpx.HTTPError as e:
-        raise RuntimeError(f"API 请求失败：{type(e).__name__}: {e}") from e
-    ct = (r.headers.get("content-type") or "").lower()
-    if r.status_code == 403 or "text/html" in ct:
-        raise CfBlockedError(f"Cloudflare 拦截（HTTP {r.status_code}）")
-    if r.status_code >= 400:
-        raise RuntimeError(f"API HTTP {r.status_code}")
-    try:
-        j = r.json()
-    except ValueError as e:
-        raise CfBlockedError("站点返回非 JSON（疑似 Cloudflare 挑战页）") from e
-    if not isinstance(j, dict):
-        raise ApiError("站点返回格式异常")
-    code = j.get("code")
-    if code != 200:
-        raise ApiError(f"站点 API 错误：{j.get('message') or code}"
-                       f"（{payload.get('path', '') if isinstance(payload, dict) else ''}）")
-    return j.get("data") or {}
+    for attempt in range(attempts):
+        kw = {
+            "trust_env": False,
+            "timeout": float(timeout or config.ACGDB_FETCH_TIMEOUT_SECONDS),
+            "follow_redirects": True,
+            "headers": _api_headers(referer_path, cookie),
+        }
+        proxy = _proxy()
+        if proxy:
+            kw["proxy"] = proxy
+        try:
+            with httpx.Client(**kw) as cli:
+                r = cli.post(url, json=payload)
+        except (httpx.HTTPError, TimeoutError, ConnectionError) as e:
+            if attempt < attempts - 1:
+                delay = _API_RETRY_SLEEP * (2 ** attempt)
+                logger.warning(
+                    f"🗂 API 请求失败（{type(e).__name__}: "
+                    f"{str(e)[:80]}），{delay:.1f}s 后重试"
+                    f"（{attempt + 1}/{attempts - 1}）…")
+                time.sleep(delay)
+                continue
+            raise RuntimeError(
+                f"API 请求失败：{type(e).__name__}: {e}") from e
+        ct = (r.headers.get("content-type") or "").lower()
+        if r.status_code == 403 or "text/html" in ct:
+            raise CfBlockedError(f"Cloudflare 拦截（HTTP {r.status_code}）")
+        if (r.status_code in (429, 500, 502, 503, 504)
+                and attempt < attempts - 1):
+            delay = _API_RETRY_SLEEP * (2 ** attempt)
+            if r.status_code == 429:
+                try:
+                    delay = max(0.0, min(float(
+                        r.headers.get("retry-after")), 300.0))
+                except (TypeError, ValueError):
+                    pass
+            logger.warning(
+                f"🗂 API HTTP {r.status_code}，{delay:.1f}s 后重试"
+                f"（{attempt + 1}/{attempts - 1}）…")
+            time.sleep(delay)
+            continue
+        if r.status_code >= 400:
+            raise RuntimeError(f"API HTTP {r.status_code}")
+        try:
+            j = r.json()
+        except ValueError as e:
+            raise CfBlockedError(
+                "站点返回非 JSON（疑似 Cloudflare 挑战页）") from e
+        if not isinstance(j, dict):
+            raise ApiError("站点返回格式异常")
+        code = j.get("code")
+        if code != 200:
+            raise ApiError(
+                f"站点 API 错误：{j.get('message') or code}"
+                f"（{payload.get('path', '') if isinstance(payload, dict) else ''}）")
+        return j.get("data") or {}
+    raise RuntimeError("API 请求失败：重试耗尽")
 
 
 def list_dir_blocking(path, cookie=None):
