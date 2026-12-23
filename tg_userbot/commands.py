@@ -138,7 +138,7 @@ _COMMAND_SUBS = {
     "/115x": {"stop", "start", "retry", "del"},
     "/wnacg": {"retry", "del", "stop", "start"},
     "/asmr": {"retry", "del", "stop", "start"},
-    "/acg": {"retry", "del", "stop", "start", "login"},
+    "/acg": {"retry", "del", "stop", "start", "login", "parallel"},
     "/115dup": {"scan", "list", "show", "del", "report", "apply"},
     "/115inv": {"scan", "reset"},
 }
@@ -311,7 +311,7 @@ def _help_text():
         "/wnacg <地址|aid> [作者] —— wnacg 漫画→115 漫画[/<作者>]→自动解压\n"
         "/asmr <asmr-300链接|RJ号> [only 关键词] —— 音声作品→本地 V1/asmr/RJ号/"
         "\n"
-        "/acg <acgdb.de目录链接> —— 逐个串行下载目录下文件→本地 V1/acgdb/<目录>/\n"
+        "/acg <acgdb.de目录链接> —— 目录内并行下载→本地 V1/acgdb/<目录>/（/acg parallel N 调并行数）\n"
         "/cmdq [成功|失败|待执行] —— 指令台账（离线回放执行情况）\n"
         "/ehentai <画廊URL> [作者] —— 种子优先，无种子走原包→漫画/作者\n"
         "/paw offline <磁链|种子> [作者] —— 离线到 漫画/<作者>/（缺省云下载）\n"

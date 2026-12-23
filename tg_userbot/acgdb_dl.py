@@ -26,8 +26,10 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.parse
+from collections import deque
 
 import httpx
 
@@ -135,7 +137,7 @@ def parse_acg_command(cmd_text):
         return low, None
     head, _, rest = body.partition(" ")
     hl = head.lower()
-    if hl in ("retry", "del"):
+    if hl in ("retry", "del", "parallel"):
         return hl, rest.strip() or None
     return "enqueue", body
 
@@ -892,14 +894,76 @@ async def refresh_cf_cookie_async(timeout=None, target_path="/"):
 
 
 # ============================================================
-# 串行下载（worker 线程里跑：一个目录逐个文件）
+# 并行配置（runtime/acgdb_config.json，/acg parallel N 实时改）
 # ============================================================
+def _parallel_bounds():
+    lo = max(1, int(getattr(config, "ACGDB_PARALLEL_MIN", 1)))
+    hi = max(lo, int(getattr(config, "ACGDB_PARALLEL_MAX", 6)))
+    return lo, hi
+
+
+def load_parallel_config():
+    """读 runtime 配置里的 parallel；缺失/损坏返回 None。"""
+    try:
+        with open(config.ACGDB_CONFIG_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError, TypeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    try:
+        n = int(data.get("parallel"))
+    except (TypeError, ValueError):
+        return None
+    lo, hi = _parallel_bounds()
+    return max(lo, min(hi, n))
+
+
+def get_parallel():
+    """当前并行列数（实时读配置文件；缺失用默认 2）。"""
+    n = load_parallel_config()
+    if n is None:
+        lo, hi = _parallel_bounds()
+        n = int(getattr(config, "ACGDB_PARALLEL_DEFAULT", 2))
+        n = max(lo, min(hi, n))
+    return n
+
+
+def save_parallel_config(n):
+    n = int(n)
+    path = config.ACGDB_CONFIG_FILE
+    d = os.path.dirname(path)
+    if d:
+        os.makedirs(d, exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"parallel": n}, f, ensure_ascii=False)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+# ============================================================
+# 目录任务（worker 线程里跑：目录内多文件并行，配置实时生效）
+# ============================================================
+_SCHED_POLL_SECONDS = 0.5
 _ACGDB_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
     max_workers=1, thread_name_prefix="acgdb-dl")
+_ACGDB_FILE_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+    max_workers=int(getattr(config, "ACGDB_PARALLEL_MAX", 6)),
+    thread_name_prefix="acgdb-file")
 
 
 def run_acgdb(path, running=None):
-    """阻塞处理一个目录任务：递归列目录 → 逐文件下载（同尺寸跳过）→ 落盘。"""
+    """阻塞处理一个目录任务：递归列目录 → 目录内并行下载（同尺寸跳过）→ 落盘。
+
+    并行路数每轮调度重新读 ``get_parallel()``（/acg parallel N 实时生效）：
+    调大立即多派发；调小不打断在途，等在途降到新值以下再派发。"""
     running = running if running is not None else {}
     files = list_tree_blocking(path)
     if not files:
@@ -909,15 +973,33 @@ def run_acgdb(path, running=None):
     prefix = root_path + "/"
     dest_dir = dest_dir_for(path)
     os.makedirs(dest_dir, exist_ok=True)
-    running.update({"path": path, "label": label_for(path),
-                    "total": len(files), "index": 0, "file": "",
-                    "done_bytes": 0, "pct": 0.0})
-    runtime_db.ACGDB_TASKS.update(path, total_files=len(files),
-                                  size_bytes=total)
-    done = 0
+
+    lock = threading.Lock()
+    agg = {"done": 0, "done_bytes": 0, "desired": get_parallel(),
+           "active": {}}
+    head = {"started": running.get("started"),
+            "path": path, "label": label_for(path)}
+
+    def _snapshot_locked():
+        act = sorted(agg["active"].values(), key=lambda x: x["index"])
+        active_copy = [{
+            "index": a["index"], "file": a["file"],
+            "file_path": a["path"], "cur_bytes": a["cur_bytes"],
+            "file_size": a["file_size"]} for a in act]
+        cur_bytes = agg["done_bytes"] + sum(a["cur_bytes"] for a in act)
+        pct = (round(min(100.0, 100.0 * cur_bytes / total), 1)
+               if total else 0.0)
+        snap = {"path": head["path"], "label": head["label"],
+                "total": len(files), "index": agg["done"],
+                "done_files": agg["done"], "file": "",
+                "done_bytes": cur_bytes, "pct": pct,
+                "parallel": agg["desired"], "active": active_copy}
+        if head["started"] is not None:
+            snap["started"] = head["started"]
+        running.update(snap)
+
+    pending = deque()
     skipped = 0
-    done_bytes = 0
-    throttle = float(getattr(config, "ACGDB_THROTTLE_SECONDS", 0.0))
     for i, f in enumerate(files, 1):
         fp = str(f.get("path") or "")
         if not fp.startswith(prefix):
@@ -927,48 +1009,134 @@ def run_acgdb(path, running=None):
             continue
         target = os.path.join(dest_dir, *parts)
         size = int(f.get("size") or 0)
-        hi = f.get("hash_info") or {}
-        running.update({"index": i, "file": parts[-1],
-                        "file_path": fp, "file_size": size,
-                        "done_bytes": done_bytes})
+        entry = {"index": i, "path": fp, "target": target,
+                 "file": parts[-1], "size": size,
+                 "hash_info": f.get("hash_info") or {}}
         if os.path.isfile(target) and os.path.getsize(target) == size:
             skipped += 1
-            done += 1
-            done_bytes += size
-            running["done_bytes"] = done_bytes
-            running["pct"] = (round(min(100.0, 100.0 * done_bytes / total), 1)
-                              if total else 0.0)
-            runtime_db.ACGDB_TASKS.update(path, done_files=done)
-            continue
+            agg["done"] += 1
+            agg["done_bytes"] += size
+        else:
+            pending.append(entry)
 
-        base_bytes = done_bytes
+    with lock:
+        _snapshot_locked()
+    runtime_db.ACGDB_TASKS.update(path, total_files=len(files),
+                                  size_bytes=total)
+    if agg["done"]:
+        runtime_db.ACGDB_TASKS.update(path, done_files=agg["done"])
 
-        def on_position(pos, _base=base_bytes, _size=size):
+    active = {}   # Future -> entry
+    first_error = None
+    throttle = float(getattr(config, "ACGDB_THROTTLE_SECONDS", 0.0))
+    next_launch_at = 0.0
+
+    def _launch(entry):
+        state = {"index": entry["index"], "file": entry["file"],
+                 "path": entry["path"], "file_size": entry["size"],
+                 "cur_bytes": 0}
+        with lock:
+            agg["active"][entry["index"]] = state
+            _snapshot_locked()
+
+        def on_position(pos, _s=state):
             pos = int(pos or 0)
-            running["cur_bytes"] = pos
-            cur = _base + (min(pos, _size) if _size else pos)
-            running["done_bytes"] = cur
-            running["pct"] = (round(min(100.0, 100.0 * cur / total), 1)
-                              if total else 0.0)
+            if _s["file_size"]:
+                pos = min(pos, _s["file_size"])
+            with lock:
+                _s["cur_bytes"] = pos
+                _snapshot_locked()
 
-        running["cur_bytes"] = 0
-        download_file_blocking(fp, target, size, hi,
-                               on_position=on_position)
-        done += 1
-        done_bytes += size
-        running["done_bytes"] = done_bytes
-        running["pct"] = (round(min(100.0, 100.0 * done_bytes / total), 1)
-                          if total else 0.0)
-        runtime_db.ACGDB_TASKS.update(path, done_files=done)
-        try:
-            runtime_db.ACGDB_TASKS.renew_lease(path)
-        except Exception:
-            pass
-        if i < len(files) and throttle > 0:
-            time.sleep(throttle)
-    running["pct"] = 100.0
-    running["done_bytes"] = total
-    return {"files": done, "total": len(files), "skipped": skipped,
+        def _work():
+            return download_file_blocking(
+                entry["path"], entry["target"], entry["size"],
+                entry["hash_info"], on_position=on_position)
+
+        fut = _ACGDB_FILE_EXECUTOR.submit(_work)
+        active[fut] = entry
+
+    while pending or active:
+        desired = get_parallel()
+        with lock:
+            agg["desired"] = desired
+        if first_error is None:
+            now = time.monotonic()
+            launched = False
+            while (len(active) < desired and pending
+                   and now >= next_launch_at):
+                entry = pending.popleft()
+                _launch(entry)
+                launched = True
+                now = time.monotonic()
+                if throttle > 0:
+                    next_launch_at = now + throttle
+            if launched:
+                with lock:
+                    _snapshot_locked()
+        if active:
+            timeout = _SCHED_POLL_SECONDS
+            if first_error is None and throttle > 0 and pending:
+                timeout = min(timeout,
+                              max(0.01, next_launch_at - time.monotonic()))
+            done, _ = concurrent.futures.wait(
+                list(active.keys()), timeout=max(0.01, timeout),
+                return_when=concurrent.futures.FIRST_COMPLETED)
+            for fut in done:
+                entry = active.pop(fut)
+                err = None
+                size = None
+                try:
+                    size = fut.result()
+                except Exception as e:
+                    err = e
+                done_now = None
+                with lock:
+                    agg["active"].pop(entry["index"], None)
+                    if err is None:
+                        finished_size = (int(size) if size
+                                         else entry["size"])
+                        agg["done"] += 1
+                        agg["done_bytes"] += finished_size
+                        done_now = agg["done"]
+                    _snapshot_locked()
+                if err is not None:
+                    logger.warning(
+                        f"🗂 [acgdb] 文件失败：{entry['path']}："
+                        f"{type(err).__name__}: {err}")
+                    if first_error is None:
+                        first_error = err
+                    pending.clear()
+                else:
+                    try:
+                        runtime_db.ACGDB_TASKS.update(
+                            path, done_files=done_now)
+                        runtime_db.ACGDB_TASKS.renew_lease(path)
+                    except Exception:
+                        pass
+        else:
+            if not pending:
+                break
+            if first_error is not None:
+                break
+            wait = _SCHED_POLL_SECONDS
+            if throttle > 0:
+                wait = min(wait,
+                           max(0.01, next_launch_at - time.monotonic()))
+            time.sleep(max(0.01, wait))
+
+    if first_error is not None:
+        with lock:
+            _snapshot_locked()
+        raise first_error
+    with lock:
+        agg["done_bytes"] = total
+        agg["active"].clear()
+        _snapshot_locked()
+        running["pct"] = 100.0
+        running["done_bytes"] = total
+        running["active"] = []
+        running["file"] = ""
+    return {"files": agg["done"], "total": len(files), "skipped": skipped,
             "size": total, "dest_dir": dest_dir, "label": label_for(path)}
 
 
@@ -1032,7 +1200,9 @@ class _AcgdbWorker(SerialTaskWorker):
         label = task.get("label") or label_for(path)
         self.running = {"path": path, "label": label,
                         "started": time.time(), "pct": 0.0,
-                        "index": 0, "total": 0, "file": ""}
+                        "index": 0, "done_files": 0, "total": 0,
+                        "file": "", "parallel": get_parallel(),
+                        "active": []}
         logger.info(f"🗂 [acgdb] 开始：{label}")
         try:
             result = await self._run_with_cf_refresh(path)
@@ -1129,7 +1299,18 @@ def status_text():
             elapsed = f"｜已跑 {m}分{s:02d}秒"
         idx, tot = running.get("index"), running.get("total")
         pct = running.get("pct", 0)
-        if tot:
+        act = running.get("active") or []
+        if act:
+            done_n = running.get("done_files", idx or 0)
+            head = (f"🗂 acgdb 下载进行中：{label}\n"
+                    f"并行 {len(act)} 路｜已完成 {done_n}/{tot} 个"
+                    f"｜{pct:.0f}%{elapsed}")
+            for a in act[:4]:
+                size = int(a.get("file_size") or 0)
+                cur = int(a.get("cur_bytes") or 0)
+                fp = f" {100 * cur / size:.0f}%" if size else ""
+                head += f"\n  ▶ {a.get('file', '')}{fp}"
+        elif tot:
             head = (f"🗂 acgdb 下载进行中：{label}\n"
                     f"第 {idx}/{tot} 个，{pct:.0f}%{elapsed}")
             if running.get("file"):
@@ -1150,7 +1331,7 @@ def status_text():
                 "（已有同尺寸跳过，断点续传）\n"
                 "  子命令：/acg stop 暂停领取｜/acg start 恢复｜"
                 "/acg retry <id|all>｜/acg del <id>｜"
-                "/acg login 刷新 Cloudflare 验证\n"
+                "/acg login 刷新 Cloudflare 验证｜/acg parallel <1-6> 并行数\n"
                 "⏳ 队列：空")
     from collections import Counter
     counts = Counter(r["status"] for r in rows)
@@ -1165,7 +1346,9 @@ def status_text():
         lines.append(f"  #{r['id']} [{r['status']}] {name}{prog}{err}")
     lines.append("操作：/acg stop 暂停领取｜/acg start 恢复｜"
                  "/acg retry <id|all>｜/acg del <id>｜"
-                 "/acg login 刷新 Cloudflare 验证")
+                 "/acg login 刷新 Cloudflare 验证｜"
+                 f"/acg parallel <{_parallel_bounds()[0]}-{_parallel_bounds()[1]}>"
+                 f"（当前 {get_parallel()} 路）")
     return "\n".join(lines)[:3900]
 
 
@@ -1189,6 +1372,21 @@ async def command_reply(cmd_text):
             return "🗂 ✅ Cloudflare 验证已刷新（cf_clearance 已保存）"
         except Exception as e:
             return f"🗂 ❌ 刷新失败：{type(e).__name__}: {e}"
+    if action == "parallel":
+        lo, hi = _parallel_bounds()
+        if not arg:
+            return (f"🗂 ⚡ 当前并行下载数：{get_parallel()}"
+                    f"（范围 {lo}-{hi}）\n"
+                    "用法：/acg parallel <N>（实时生效，正在下载的文件不中断）")
+        if not str(arg).isdigit():
+            return f"🗂 用法：/acg parallel <{lo}-{hi}>"
+        n = int(arg)
+        if not (lo <= n <= hi):
+            return f"🗂 ❌ 并行数需在 {lo}-{hi} 之间（当前 {get_parallel()}）"
+        save_parallel_config(n)
+        logger.info(f"🗂 acgdb 并行下载数设为 {n}（/acg parallel）")
+        return (f"🗂 ✅ 并行下载数已设置为 {n}"
+                "（下个新文件立即生效，正在下载的不受影响）")
     if action == "retry":
         if not arg:
             return "🗂 用法：/acg retry <id|all>"

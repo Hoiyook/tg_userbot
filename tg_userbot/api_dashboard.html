@@ -668,14 +668,18 @@ async function refresh() {
     });
     const acgRuns = (d.acgdb && d.acgdb.running) || [];
     acgRuns.forEach(r => {
-      const sub = [];
-      if (r.total) sub.push("第 " + (r.index||0) + "/" + r.total + " 个");
-      if (r.file) sub.push(r.file);
+      const act = r.active || [];
+      const doneN = (r.done_files != null) ? r.done_files : (r.index || 0);
+      const head = act.length
+        ? "（并行 " + act.length + " 路 · " + doneN + "/" + (r.total||0) + " 个）"
+        : (r.total ? "（第 " + doneN + "/" + r.total + " 个）" : "");
+      const sub = act.length
+        ? act.map(a => esc(a.file || "")).join("、")
+        : esc(r.file || "下载中");
       live.push('<div class="task"><div class="name">🗂 acgdb ' +
-        esc(r.label || "") +
-        (r.total ? "（第 " + esc(r.index) + "/" + esc(r.total) + " 个）" : "") +
+        esc(r.label || "") + head +
         '</div><div class="bar"><i style="width:' + (r.pct||0) + '%"></i></div>' +
-        '<div class="meta"><span>' + esc(sub.join(" · ") || "下载中") +
+        '<div class="meta"><span>' + sub +
         '</span><span class="pct">' + Math.round(r.pct||0) + '%</span></div></div>');
     });
     // 等待队列：排队的任务跟在在途后面（最多 5 条 + 折叠汇总）

@@ -107,10 +107,24 @@ def render_now() -> str:
         runs = acgdb_dl.running_list()
         if runs:
             r = runs[0]
-            lines.append(
-                f"🗂 acgdb：{(r.get('label') or '')[:30]}"
-                f" 第 {r.get('index', 0)}/{r.get('total', 0)} 个"
-                f" {float(r.get('pct') or 0):.0f}%")
+            act = r.get("active") or []
+            label = (r.get("label") or "")[:30]
+            if act:
+                line = (
+                    f"🗂 acgdb：{label} 并行 {len(act)} 路"
+                    f" {r.get('done_files', r.get('index', 0))}"
+                    f"/{r.get('total', 0)} 个"
+                    f" {float(r.get('pct') or 0):.0f}%")
+                names = "、".join((a.get("file") or "")[:16]
+                                 for a in act[:2])
+                if names:
+                    line += f"｜{names}"
+                lines.append(line)
+            else:
+                lines.append(
+                    f"🗂 acgdb：{label}"
+                    f" 第 {r.get('index', 0)}/{r.get('total', 0)} 个"
+                    f" {float(r.get('pct') or 0):.0f}%")
         else:
             lines.append("🗂 acgdb：空闲")
     except Exception:

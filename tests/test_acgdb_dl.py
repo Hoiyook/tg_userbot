@@ -84,7 +84,9 @@ class ParseAcgCommandTest(unittest.TestCase):
                 ("/acg login", "/acg_login", ("login", None)),
                 ("/acg retry all", "/acg_retry all", ("retry", "all")),
                 ("/acg retry 5", "/acg_retry 5", ("retry", "5")),
-                ("/acg del 5", "/acg_del 5", ("del", "5"))):
+                ("/acg del 5", "/acg_del 5", ("del", "5")),
+                ("/acg parallel", "/acg_parallel", ("parallel", None)),
+                ("/acg parallel 3", "/acg_parallel 3", ("parallel", "3"))):
             self.assertEqual(acgdb_dl.parse_acg_command(space), want, space)
             self.assertEqual(acgdb_dl.parse_acg_command(under), want, under)
 
@@ -955,8 +957,21 @@ class RunAcgdbTest(_AcgdbDbTestCase):
         self._p2 = mock.patch.object(config, "ACGDB_THROTTLE_SECONDS", 0)
         self._p2.start()
         self.addCleanup(self._p2.stop)
+        self.cfg_path = os.path.join(self.dir, "acgdb_config.json")
+        self._p3 = mock.patch.object(config, "ACGDB_CONFIG_FILE",
+                                     self.cfg_path)
+        self._p3.start()
+        self.addCleanup(self._p3.stop)
+        self._p4 = mock.patch.object(acgdb_dl, "_SCHED_POLL_SECONDS", 0.02)
+        self._p4.start()
+        self.addCleanup(self._p4.stop)
+
+    def write_cfg(self, n):
+        with open(self.cfg_path, "w", encoding="utf-8") as f:
+            json.dump({"parallel": n}, f)
 
     def test_serial_download_skip_existing_and_progress(self):
+        self.write_cfg(1)
         runtime_db.ACGDB_TASKS.enqueue(ROOT, label=acgdb_dl.label_for(ROOT))
         files = [
             {"path": ROOT + "/A/f1.mp4", "size": 10,
@@ -1041,6 +1056,141 @@ class RunAcgdbTest(_AcgdbDbTestCase):
                                side_effect=fake_dl):
             acgdb_dl.run_acgdb(ROOT, running)
         self.assertEqual(seen, [25.0, 100.0])
+
+    def test_default_parallel_two_streams_and_pool_name(self):
+        """默认并行 2 路：目录内两个文件同时在下载线程池跑；不会超过 2。"""
+        self.assertFalse(os.path.exists(self.cfg_path))
+        runtime_db.ACGDB_TASKS.enqueue(ROOT, label=acgdb_dl.label_for(ROOT))
+        files = [{"path": ROOT + f"/f{i}.mp4", "size": 10, "hash_info": {}}
+                 for i in range(1, 5)]
+        lock = threading.Lock()
+        active = {"n": 0, "max": 0}
+        threads = []
+        barrier = threading.Barrier(2, timeout=5)
+
+        def fake_dl(file_path, dest, expected_size, hash_info=None,
+                    on_position=None, cookie=None):
+            threads.append(threading.current_thread().name)
+            with lock:
+                active["n"] += 1
+                active["max"] = max(active["max"], active["n"])
+            try:
+                barrier.wait()   # 第 1、2 个必须同时在跑；单线程会超时失败
+            finally:
+                pass
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            with open(dest, "wb") as f:
+                f.write(b"x" * expected_size)
+            if on_position:
+                on_position(expected_size)
+            with lock:
+                active["n"] -= 1
+            return expected_size
+
+        running = {}
+        with mock.patch.object(acgdb_dl, "list_tree_blocking",
+                               return_value=files), \
+             mock.patch.object(acgdb_dl, "download_file_blocking",
+                               side_effect=fake_dl):
+            out = acgdb_dl.run_acgdb(ROOT, running)
+        self.assertEqual(out["files"], 4)
+        self.assertEqual(active["max"], 2)
+        self.assertEqual(running["pct"], 100.0)
+        self.assertEqual(running["active"], [])
+        self.assertEqual(running["parallel"], 2)
+        self.assertTrue(any(t.startswith("acgdb-file") for t in threads),
+                        threads)
+        self.assertEqual(runtime_db.ACGDB_TASKS.get(ROOT)["done_files"], 4)
+
+    def test_parallel_config_changes_live(self):
+        """运行中改 acgdb_config.json：调大立即多开；调小不打断在途、
+        等在途降到新值以下才继续派发。"""
+        self.write_cfg(1)
+        files = [{"path": ROOT + f"/f{i}.mp4", "size": 10, "hash_info": {}}
+                 for i in range(1, 5)]
+        lock = threading.Lock()
+        started = []
+        finished = []
+        gates = {1: threading.Event(), 2: threading.Event()}
+        active = {"n": 0, "max": 0}
+
+        def fake_dl(file_path, dest, expected_size, hash_info=None,
+                    on_position=None, cookie=None):
+            idx = int(os.path.basename(file_path).split("f")[1].split(".")[0])
+            with lock:
+                started.append(idx)
+                active["n"] += 1
+                active["max"] = max(active["max"], active["n"])
+            if idx in gates:
+                gates[idx].wait(5)
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            with open(dest, "wb") as f:
+                f.write(b"x" * expected_size)
+            if on_position:
+                on_position(expected_size)
+            with lock:
+                active["n"] -= 1
+                finished.append(idx)
+            return expected_size
+
+        running = {}
+        result = {}
+
+        def worker():
+            with mock.patch.object(acgdb_dl, "list_tree_blocking",
+                                   return_value=files), \
+                 mock.patch.object(acgdb_dl, "download_file_blocking",
+                                   side_effect=fake_dl):
+                result["out"] = acgdb_dl.run_acgdb(ROOT, running)
+
+        t = threading.Thread(target=worker, daemon=True)
+        with mock.patch.object(acgdb_dl, "list_tree_blocking",
+                               return_value=files), \
+             mock.patch.object(acgdb_dl, "download_file_blocking",
+                               side_effect=fake_dl):
+            t.start()
+            deadline = time.time() + 3
+            while time.time() < deadline:
+                with lock:
+                    if started:
+                        break
+                time.sleep(0.01)
+            with lock:
+                self.assertEqual(started, [1])
+            # 调大到 2：第二个文件应立即启动
+            self.write_cfg(2)
+            deadline = time.time() + 3
+            while time.time() < deadline:
+                with lock:
+                    if 2 in started:
+                        break
+                time.sleep(0.01)
+            with lock:
+                self.assertEqual(sorted(started), [1, 2])
+            self.assertTrue(running.get("active"), "running 应带并行文件列表")
+            self.assertEqual(len(running["active"]), 2)
+            self.assertEqual({a["file"] for a in running["active"]},
+                             {"f1.mp4", "f2.mp4"})
+            # 调小回 1：放掉 f1 后 f2 仍在跑，f3 不得启动
+            self.write_cfg(1)
+            gates[1].set()
+            deadline = time.time() + 3
+            while time.time() < deadline:
+                with lock:
+                    if 1 in finished:
+                        break
+                time.sleep(0.01)
+            time.sleep(0.15)
+            with lock:
+                self.assertNotIn(3, started)
+                self.assertLessEqual(active["max"], 2)
+            gates[2].set()
+            t.join(timeout=5)
+        self.assertFalse(t.is_alive(), "并行下载线程未结束")
+        self.assertEqual(result["out"]["files"], 4)
+        with lock:
+            self.assertEqual(sorted(finished), [1, 2, 3, 4])
+            self.assertLessEqual(active["max"], 2)
 
 
 class AcgdbWorkerTest(_AcgdbDbTestCase):
@@ -1262,6 +1412,48 @@ class AcgdbCommandTest(_AcgdbDbTestCase):
         self.assertIn("用法", self._reply("/acg retry x"))
         self.assertIn("用法", self._reply("/acg del x"))
 
+    def test_parallel_command_persists_and_validates(self):
+        cfg = os.path.join(self.dir, "acgdb_config.json")
+        with mock.patch.object(config, "ACGDB_CONFIG_FILE", cfg):
+            self.assertEqual(acgdb_dl.get_parallel(), 2)  # 默认 2 路
+            out = self._reply("/acg parallel")
+            self.assertIn("2", out)
+            self.assertIn("/acg parallel", out)
+            out = self._reply("/acg parallel 3")
+            self.assertIn("已设置为 3", out)
+            self.assertEqual(acgdb_dl.get_parallel(), 3)
+            with open(cfg, encoding="utf-8") as f:
+                self.assertEqual(json.load(f)["parallel"], 3)
+            self.assertIn("❌", self._reply("/acg parallel 0"))
+            self.assertIn("❌", self._reply("/acg parallel 7"))
+            self.assertIn("用法", self._reply("/acg parallel abc"))
+            self.assertEqual(acgdb_dl.get_parallel(), 3)
+            # 直接改文件也立即被读到（实时生效的底层）
+            with open(cfg, "w", encoding="utf-8") as f:
+                json.dump({"parallel": 5}, f)
+            self.assertEqual(acgdb_dl.get_parallel(), 5)
+
+    def test_status_text_shows_parallel_active_files(self):
+        saved = dict(acgdb_dl._WORKER.running)
+        acgdb_dl._WORKER.running = {
+            "label": "3D/avharu/2025/2025-07-NS", "pct": 50.0,
+            "index": 43, "done_files": 43, "total": 75,
+            "file": "a.mp4", "parallel": 2,
+            "active": [
+                {"index": 44, "file": "a.mp4", "cur_bytes": 50,
+                 "file_size": 100, "file_path": "/x/a.mp4"},
+                {"index": 45, "file": "b.mp4", "cur_bytes": 0,
+                 "file_size": 100, "file_path": "/x/b.mp4"}]}
+        try:
+            st = acgdb_dl.status_text()
+        finally:
+            acgdb_dl._WORKER.running = saved
+        self.assertIn("并行 2 路", st)
+        self.assertIn("43/75", st)
+        self.assertIn("a.mp4", st)
+        self.assertIn("b.mp4", st)
+        self.assertIn("/acg parallel", st)
+
     def test_login_refreshes_cookie(self):
         with mock.patch.object(acgdb_dl, "refresh_cf_cookie_async",
                                new=mock.AsyncMock(return_value="TOK")):
@@ -1319,6 +1511,8 @@ class CommandWiringTest(unittest.TestCase):
                          "/acg_stop")
         self.assertEqual(commands._canonical_command("/acg login"),
                          "/acg_login")
+        self.assertEqual(commands._canonical_command("/acg parallel 3"),
+                         "/acg_parallel 3")
 
     def test_handle_command_dispatches(self):
         from tg_userbot import commands
@@ -1466,6 +1660,8 @@ class AcgdbDashboardGuardTest(unittest.TestCase):
                       "队列页渠道列表缺 acgdb")
         self.assertIn("runCmdDirect('/acg stop')".replace("'", "\\'"), html)
         self.assertIn("runCmdDirect('/acg retry all')".replace("'", "\\'"), html)
+        self.assertIn("r.active", html, "面板未渲染并行下载文件列表")
+        self.assertIn("并行", html)
 
 
 class AcgdbHealthTest(_AcgdbDbTestCase):
