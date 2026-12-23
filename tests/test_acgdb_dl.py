@@ -1473,6 +1473,36 @@ class AcgdbWorkerTest(_AcgdbDbTestCase):
         self.assertEqual(runtime_db.ACGDB_TASKS.get(ROOT)["status"],
                          "PENDING")
 
+    def test_failed_transient_task_auto_requeued(self):
+        """即使任务已是 FAILED，只要错误是瞬时网络/风控类，启动恢复/
+        周期恢复要自动重投（网络恢复后无需人工干预）。"""
+        runtime_db.ACGDB_TASKS.enqueue(ROOT, label="L")
+        runtime_db.ACGDB_TASKS.claim_next()
+        runtime_db.ACGDB_TASKS.fail(
+            ROOT, "RuntimeError: API 请求失败：ConnectError: [SSL: "
+            "UNEXPECTED_EOF_WHILE_READING] EOF occurred", max_attempts=1)
+        self.assertEqual(runtime_db.ACGDB_TASKS.get(ROOT)["status"],
+                         "FAILED")
+        w = acgdb_dl._AcgdbWorker()
+        w.recover_startup()
+        row = runtime_db.ACGDB_TASKS.get(ROOT)
+        self.assertEqual(row["status"], "PENDING")
+        self.assertEqual(row["attempts"], 0)
+        self.assertIsNone(row["next_retry_at"])
+
+    def test_failed_permanent_task_not_requeued(self):
+        runtime_db.ACGDB_TASKS.enqueue(ROOT, label="L")
+        runtime_db.ACGDB_TASKS.claim_next()
+        runtime_db.ACGDB_TASKS.fail(
+            ROOT, "HashMismatchError: sha256 校验失败：abc ≠ def",
+            max_attempts=1)
+        self.assertEqual(runtime_db.ACGDB_TASKS.get(ROOT)["status"],
+                         "FAILED")
+        w = acgdb_dl._AcgdbWorker()
+        w.recover_periodic()
+        self.assertEqual(runtime_db.ACGDB_TASKS.get(ROOT)["status"],
+                         "FAILED")
+
     def test_download_runs_in_dedicated_executor(self):
         """下载线程必须走专用线程池（不走默认池，也不在事件循环线程跑）。"""
         self._enqueue(ROOT)

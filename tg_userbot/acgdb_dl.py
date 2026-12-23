@@ -1218,12 +1218,13 @@ def run_acgdb(path, running=None):
 
 _TRANSIENT_TASK_MARKS = (
     "ConnectError", "RemoteProtocolError", "ReadError", "ReadTimeout",
-    "WriteTimeout", "Timeout", "TimeoutException", "SSL",
-    "UNEXPECTED_EOF", "Server disconnected", "peer closed connection",
-    "Broken pipe", "Connection reset", "ConnectionError",
-    "下载反复中断", "下载被限流", "下载被拒", "HTTP 429",
-    "HTTP 500", "HTTP 502", "HTTP 503", "HTTP 504",
-    "API 请求失败", "Cloudflare",
+    "WriteError", "WriteTimeout", "Timeout", "TimeoutException",
+    "PoolTimeout", "ProxyError", "NetworkError", "TransportError",
+    "SSL", "UNEXPECTED_EOF", "Server disconnected",
+    "peer closed connection", "Broken pipe", "Connection reset",
+    "ConnectionError", "下载反复中断", "下载被限流", "下载被拒",
+    "下载链接失效", "HTTP 429", "HTTP 500", "HTTP 502", "HTTP 503",
+    "HTTP 504", "API 请求失败", "Cloudflare",
 )
 
 
@@ -1255,11 +1256,35 @@ class _AcgdbWorker(SerialTaskWorker):
     def release(self, task):
         return runtime_db.ACGDB_TASKS.release(task["path"])
 
+    def _requeue_transient_failed(self):
+        """把因瞬时网络/风控错误落成 FAILED 的任务自动重投 PENDING
+        （网络恢复后无需人工 /acg retry；永久错误保持 FAILED）。"""
+        try:
+            rows = runtime_db.ACGDB_TASKS.list(status="FAILED", limit=100)
+        except Exception as e:
+            logger.warning(f"🗂 acgdb 读取 FAILED 队列失败（忽略）：{e}")
+            return 0
+        n = 0
+        for r in rows:
+            if not is_transient_task_error(r.get("error")):
+                continue
+            try:
+                if runtime_db.ACGDB_TASKS.retry(r["path"]):
+                    n += 1
+            except Exception as e:
+                logger.warning(
+                    f"🗂 acgdb 自动重投 {r.get('path')} 失败（忽略）：{e}")
+        if n:
+            logger.info(f"🗂 acgdb 自动重投 {n} 条瞬时故障 FAILED 任务")
+        return n
+
     def recover_startup(self):
         runtime_db.ACGDB_TASKS.recover_expired()
+        self._requeue_transient_failed()
 
     def recover_periodic(self):
         runtime_db.ACGDB_TASKS.recover_expired()
+        self._requeue_transient_failed()
 
     def renew_lease(self, task):
         return runtime_db.ACGDB_TASKS.renew_lease(task["path"])
