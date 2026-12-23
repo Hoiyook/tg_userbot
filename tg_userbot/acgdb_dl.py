@@ -60,6 +60,14 @@ class DownloadRejectedError(RuntimeError):
     直链重试即可，属瞬时错误，不需要重取签名或刷新清关 cookie。"""
 
 
+class RateLimitedError(RuntimeError):
+    """下载节点 HTTP 429 限流（带可选 Retry-After）。"""
+
+    def __init__(self, message, retry_after=None):
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
 class ApiError(RuntimeError):
     """站点 API 返回业务错误（路径不存在等）。"""
 
@@ -388,6 +396,7 @@ def get_raw_url_blocking(file_path, cookie=None):
 # ============================================================
 _SIGN_RETRY_SLEEP = 1.0
 _FILE_RETRY_SLEEP = 2.0
+_RATE_LIMIT_BASE_SLEEP = 5.0
 
 
 def pick_hash(hash_info):
@@ -460,6 +469,14 @@ def _download_once(url, part, proxy=None, on_position=None, timeout=None):
                     "下载节点拒绝（HTTP 403，CDN 偶发空 body）")
             if status == 404:
                 raise RuntimeError("文件不存在（HTTP 404）")
+            if status == 429:
+                ra = None
+                try:
+                    ra = float(resp.headers.get("retry-after"))
+                except (TypeError, ValueError):
+                    ra = None
+                raise RateLimitedError("下载被限流（HTTP 429）",
+                                       retry_after=ra)
             if status not in (200, 206):
                 raise RuntimeError(f"下载 HTTP {status}")
             ct = (resp.headers.get("content-type") or "").lower()
@@ -520,6 +537,9 @@ def download_file_blocking(file_path, dest, expected_size, hash_info=None,
     zero_progress_fails = 0
     retry_limit = max(1, int(getattr(
         config, "ACGDB_FILE_RETRY_LIMIT", 4)))
+    rate_fails = 0
+    rate_limit = max(1, int(getattr(
+        config, "ACGDB_RATE_LIMIT_RETRY", 6)))
     last_progress_size = (os.path.getsize(part)
                           if os.path.isfile(part) else 0)
     while True:
@@ -539,6 +559,23 @@ def download_file_blocking(file_path, dest, expected_size, hash_info=None,
                 raise RuntimeError(
                     f"下载链接失效（重取签名仍失败）：{e}")
             time.sleep(_SIGN_RETRY_SLEEP)
+        except RateLimitedError as e:
+            # HTTP 429 限流：按 Retry-After（或指数退避）等待后重试同一
+            # 签名直链，不再一次 429 就失败整个目录任务。
+            rate_fails += 1
+            if rate_fails >= rate_limit:
+                raise RuntimeError(
+                    f"下载被限流（HTTP 429，连续 {rate_fails} 次）")
+            if e.retry_after is not None:
+                delay = float(e.retry_after)
+            else:
+                delay = _RATE_LIMIT_BASE_SLEEP * (2 ** (rate_fails - 1))
+            delay = max(0.0, min(delay, 300.0))
+            logger.warning(
+                f"🗂 下载被限流（HTTP 429），{delay:.0f}s 后重试"
+                f"（{rate_fails}/{rate_limit}）…")
+            time.sleep(delay)
+            continue
         except (httpx.HTTPError, TimeoutError, ConnectionError,
                 DownloadRejectedError) as e:
             # 2026-12-22 实发：代理/远端下 300MB 文件时中途掐断连接

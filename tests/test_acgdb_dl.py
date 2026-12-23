@@ -484,6 +484,7 @@ class _RangeHandler(BaseHTTPRequestHandler):
     stall_mode = {"on": False}
     drop_first = {"armed": False, "dropped": False, "ranges": []}
     flaky = {"remaining": 0, "hits": 0}
+    ratelimit = {"remaining": 0, "hits": 0, "retry_after": None}
 
     def log_message(self, *a):
         pass
@@ -510,6 +511,19 @@ class _RangeHandler(BaseHTTPRequestHandler):
             rng = self.headers.get("Range")
             type(self).ranges.append(rng)
             self._send_data(rng)
+            return
+        if self.path == "/ratelimit":
+            st = type(self).ratelimit
+            st["hits"] += 1
+            if st["remaining"] > 0:
+                st["remaining"] -= 1
+                self.send_response(429)
+                if st.get("retry_after") is not None:
+                    self.send_header("Retry-After", str(st["retry_after"]))
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self._send_data(self.headers.get("Range"))
             return
         if self.path == "/flaky403":
             st = type(self).flaky
@@ -594,6 +608,8 @@ class DownloadTest(unittest.TestCase):
         _RangeHandler.drop_first = {"armed": False, "dropped": False,
                                     "ranges": []}
         _RangeHandler.flaky = {"remaining": 0, "hits": 0}
+        _RangeHandler.ratelimit = {"remaining": 0, "hits": 0,
+                                   "retry_after": None}
 
     def test_download_once_full_then_resume(self):
         part = os.path.join(self.dir, "a.part")
@@ -745,6 +761,52 @@ class DownloadTest(unittest.TestCase):
             self.assertEqual(f.read(), _RangeHandler.DATA)
         self.assertEqual(get.call_count, 1, "403 不应触发重取签名")
         self.assertEqual(_RangeHandler.flaky["hits"], 3)
+
+    def test_download_once_429_raises_rate_limited_with_retry_after(self):
+        _RangeHandler.ratelimit = {"remaining": 1, "hits": 0,
+                                   "retry_after": 7}
+        part = os.path.join(self.dir, "rl.part")
+        with self.assertRaises(acgdb_dl.RateLimitedError) as cm:
+            acgdb_dl._download_once(self.base + "/ratelimit", part)
+        self.assertEqual(cm.exception.retry_after, 7.0)
+
+    def test_download_file_blocking_429_retries_and_succeeds(self):
+        """CDN 临时 429 限流：单文件内自动退避重试（同签名直链），不失败任务。"""
+        _RangeHandler.ratelimit = {"remaining": 2, "hits": 0,
+                                   "retry_after": 0}
+        dest = os.path.join(self.dir, "rl", "a.mp4")
+        with mock.patch.object(
+                acgdb_dl, "get_raw_url_blocking",
+                return_value=(self.base + "/ratelimit", {})) as get, \
+             mock.patch.object(acgdb_dl, "_RATE_LIMIT_BASE_SLEEP", 0):
+            size = acgdb_dl.download_file_blocking(
+                "/root/a.mp4", dest, len(_RangeHandler.DATA), {},
+                on_position=lambda p: None)
+        self.assertEqual(size, len(_RangeHandler.DATA))
+        with open(dest, "rb") as f:
+            self.assertEqual(f.read(), _RangeHandler.DATA)
+        self.assertEqual(_RangeHandler.ratelimit["hits"], 3)
+        self.assertEqual(get.call_count, 1)
+
+    def test_download_file_blocking_429_limit_fails(self):
+        import httpx
+        dest = os.path.join(self.dir, "rllim", "a.mp4")
+
+        def boom(*a, **k):
+            raise acgdb_dl.RateLimitedError("下载被限流（HTTP 429）")
+
+        with mock.patch.object(
+                acgdb_dl, "get_raw_url_blocking",
+                return_value=(self.base + "/data", {})), \
+             mock.patch.object(acgdb_dl, "_download_once", side_effect=boom) as dl, \
+             mock.patch.object(acgdb_dl, "_RATE_LIMIT_BASE_SLEEP", 0), \
+             mock.patch.object(config, "ACGDB_RATE_LIMIT_RETRY", 2):
+            with self.assertRaises(RuntimeError) as cm:
+                acgdb_dl.download_file_blocking(
+                    "/root/a.mp4", dest, 2048, {},
+                    on_position=lambda p: None)
+        self.assertIn("限流", str(cm.exception))
+        self.assertEqual(dl.call_count, 2)
 
     def test_download_file_blocking_hash_mismatch_removes_part(self):
         dest = os.path.join(self.dir, "m", "a.mp4")

@@ -1798,6 +1798,7 @@ ACGDB_FETCH_TIMEOUT_SECONDS = 25.0      # API 请求超时
 ACGDB_FILE_TIMEOUT_SECONDS = 60.0       # 单文件下载读超时（流式分块）
 ACGDB_MAX_ATTEMPTS = 5                  # 任务级失败重试上限
 ACGDB_FILE_RETRY_LIMIT = 6              # 单文件连续无进展断连/403重试上限
+ACGDB_RATE_LIMIT_RETRY = 6              # 单文件 HTTP 429 限流退避重试上限
 ACGDB_PARALLEL_DEFAULT = 2              # 目录内并行下载文件数默认（/acg parallel 实时可改）
 ACGDB_PARALLEL_MIN = 1
 ACGDB_PARALLEL_MAX = 6
